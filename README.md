@@ -32,12 +32,34 @@ Copy `.env.example` to `.env` and fill in values when configuration lands (stage
 ```text
 src/ml_service/   application code (src layout: imports always hit the installed package)
 tests/            test suite
+.pre-commit-config.yaml  commit-time checks (ruff, pyright)
+.github/pull_request_template.md  PR description structure
 pyproject.toml    project metadata, dependencies, tooling config
 uv.lock           pinned, cross-platform dependency resolution (commit it)
 .env.example      documented environment variables (the real .env is never committed)
 ```
 
 Configuration split: `pyproject.toml` describes the project itself; YAML files (added with the config stage) describe how the application runs.
+
+## Development
+
+```bash
+uv sync                           # install runtime + dev tools from uv.lock
+uv run pre-commit install         # enable the git hook (once per clone)
+```
+
+Tools (ruff and pyright are configured in `pyproject.toml`):
+
+```bash
+uv run ruff check                 # lint (add --fix to apply safe fixes)
+uv run ruff format --diff         # preview formatting; `ruff format --check` for CI-style check
+uv run pyright                    # static typing, "standard" mode
+uv run pre-commit run --all-files # run every hook on the whole repo
+```
+
+The pre-commit hooks run ruff check, ruff format and pyright through `uv run --locked`, so they use the
+versions pinned in `uv.lock`. If a hook rewrites a file, the commit fails: review, `git add` the changes and
+commit again. Do not bypass with `--no-verify`; the hook is a local safety net, not a replacement for review.
 
 ## Dependencies
 
