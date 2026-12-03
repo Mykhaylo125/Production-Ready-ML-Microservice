@@ -1,0 +1,8 @@
+api:
+  host: 0.0.0.0 #listen on all interfaces so the container accepts outside traffic
+
+logging:
+  format: json
+
+mlflow:
+  tracking_uri: http://mlflow:5000 #Compose service name, revisited in the containerization stage

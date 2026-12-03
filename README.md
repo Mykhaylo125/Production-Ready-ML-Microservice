@@ -31,6 +31,7 @@ Copy `.env.example` to `.env` and fill in values when configuration lands (stage
 
 ```text
 src/ml_service/   application code (src layout: imports always hit the installed package)
+configs/          YAML runtime configuration (default + per-profile overrides)
 tests/            test suite
 .pre-commit-config.yaml  commit-time checks (ruff, pyright)
 .github/pull_request_template.md  PR description structure
@@ -54,12 +55,36 @@ Tools (ruff and pyright are configured in `pyproject.toml`):
 uv run ruff check                 # lint (add --fix to apply safe fixes)
 uv run ruff format --diff         # preview formatting; `ruff format --check` for CI-style check
 uv run pyright                    # static typing, "standard" mode
+uv run pytest                     # tests
 uv run pre-commit run --all-files # run every hook on the whole repo
 ```
 
 The pre-commit hooks run ruff check, ruff format and pyright through `uv run --locked`, so they use the
 versions pinned in `uv.lock`. If a hook rewrites a file, the commit fails: review, `git add` the changes and
 commit again. Do not bypass with `--no-verify`; the hook is a local safety net, not a replacement for review.
+
+## Configuration
+
+All settings are loaded once by `ml_service.config.get_settings()` (typed with pydantic-settings); nothing else reads the environment.
+
+```text
+configs/default.yaml   shared, non-secret settings (api, model, logging, database, mlflow)
+configs/dev.yaml       overrides for the dev profile (e.g. DEBUG logging)
+configs/prod.yaml      overrides for the prod profile (e.g. JSON logs, listen on 0.0.0.0)
+.env                   local, never committed: APP_ENV and (later) secrets; see .env.example
+```
+
+- **Profile:** set `APP_ENV=dev|prod` (default `dev`). The profile file is deep-merged on top of `default.yaml`.
+- **Precedence (highest first):** environment variables > `.env` > YAML. Override any value with a double-underscore path, e.g. `API__PORT=9000 LOGGING__LEVEL=WARNING`.
+- **Config directory:** `./configs` by default, or set `CONFIG_DIR`.
+- **Fail fast:** a missing file, unknown key, wrong type or unknown profile raises `ConfigError` at startup naming the offending field.
+- **Secrets** (API keys, credentials) go only in `.env`, never in `configs/`. Unknown keys in YAML are rejected, so a pasted secret fails startup.
+- These application profiles are unrelated to Docker Compose profiles, which only choose which services start.
+
+```bash
+cp .env.example .env
+APP_ENV=prod uv run python -c "from ml_service.config import get_settings; print(get_settings())"
+```
 
 ## Dependencies
 

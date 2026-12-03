@@ -1,0 +1,146 @@
+"""Typed application configuration.
+
+Non-secret settings live in YAML (configs/default.yaml + configs/<APP_ENV>.yaml, deep-merged).
+Precedence, highest first: environment variables > .env > YAML. Values exist only in YAML (no
+duplicated defaults in code), so a missing key fails at startup. Everything else in the codebase
+calls get_settings() instead of reading os.environ.
+"""
+
+from functools import lru_cache, reduce
+from logging import getLogger
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic_settings import (
+    BaseSettings,
+    InitSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
+# imported as a bare name: Settings has a "logging" field that would shadow the module
+logger = getLogger(__name__)
+
+AppEnv = Literal["dev", "prod"]
+DEFAULT_APP_ENV: AppEnv = "dev"
+ENV_FILE = ".env"
+
+
+class ConfigError(Exception):
+    """Configuration is missing or invalid; raised at startup so the app fails fast."""
+
+
+class _Section(BaseModel):
+    # forbid: a typo or a secret pasted into YAML fails startup instead of being ignored
+    model_config = ConfigDict(extra="forbid")
+
+
+class ApiSettings(_Section):
+    host: str
+    port: int = Field(ge=1, le=65535)
+
+
+class ModelSettings(_Section):
+    name: str
+
+
+class LoggingSettings(_Section):
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+    format: Literal["text", "json"]
+
+
+class DatabaseSettings(_Section):
+    path: Path
+
+
+class MlflowSettings(_Section):
+    tracking_uri: str
+    experiment_name: str
+
+
+class _Bootstrap(BaseSettings):
+    """Reads only what decides which YAML files to load (APP_ENV, CONFIG_DIR)."""
+
+    model_config = SettingsConfigDict(env_file=ENV_FILE, extra="ignore")
+
+    app_env: AppEnv = DEFAULT_APP_ENV
+    config_dir: Path = Path("configs")
+
+
+class Settings(BaseSettings):
+    # top-level extra is "ignore" because .env may hold unrelated variables; unknown top-level
+    # YAML keys are rejected explicitly in settings_customise_sources instead
+    model_config = SettingsConfigDict(env_file=ENV_FILE, env_nested_delimiter="__", extra="ignore")
+
+    app_env: AppEnv = DEFAULT_APP_ENV
+    api: ApiSettings
+    model: ModelSettings
+    logging: LoggingSettings
+    database: DatabaseSettings
+    mlflow: MlflowSettings
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        boot = _Bootstrap()
+        files = [boot.config_dir / "default.yaml", boot.config_dir / f"{boot.app_env}.yaml"]
+        # app_env picks the file, so it is not a YAML key
+        allowed_keys = set(settings_cls.model_fields) - {"app_env"}
+        yaml_data = reduce(_deep_merge, (_read_yaml(f, allowed_keys) for f in files))
+        logger.info("Loading config profile=%s files=%s", boot.app_env, [str(f) for f in files])
+        yaml_source = InitSettingsSource(settings_cls, init_kwargs=yaml_data)
+        # order = priority, highest first
+        return init_settings, env_settings, dotenv_settings, yaml_source
+
+
+def _read_yaml(path: Path, allowed_keys: set[str]) -> dict[str, Any]:
+    """Read one config file, raising ConfigError that names the file for every failure mode."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError as exc:
+        raise ConfigError(f"Missing config file: {path}") from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"Malformed YAML in {path}: {exc}") from exc
+    except OSError as exc:
+        raise ConfigError(f"Cannot read config file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: top level must be a mapping, got {type(data).__name__}")
+    unknown = sorted(set(data) - allowed_keys)
+    if unknown:
+        raise ConfigError(
+            f"{path}: unknown top-level key(s) {unknown}, allowed: {sorted(allowed_keys)}"
+        )
+    return data
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Merge override into base, recursing into nested mappings; override wins on conflicts."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _format_errors(exc: ValidationError) -> str:
+    return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Load and validate settings once; raise ConfigError with a readable message on failure."""
+    try:
+        # required fields are filled by the sources above, which pyright cannot see
+        return Settings()  # pyright: ignore[reportCallIssue]
+    except ValidationError as exc:
+        raise ConfigError(f"Invalid configuration: {_format_errors(exc)}") from exc
