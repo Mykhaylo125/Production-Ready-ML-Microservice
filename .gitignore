@@ -231,3 +231,6 @@ __marimo__/
 
 # Local personal notes for the agentic harness
 CLAUDE.local.md
+
+# Database files (SQLite, WAL side files)
+/data/
