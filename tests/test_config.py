@@ -107,6 +107,16 @@ def test_invalid_profile_content_fails_clearly(config_dir: Path, dev_yaml: str, 
         get_settings()
 
 
+def test_malformed_yaml_error_names_the_real_file_not_a_placeholder(config_dir: Path):
+    (config_dir / "dev.yaml").write_text("api: [unclosed\n")
+    with pytest.raises(ConfigError) as excinfo:
+        get_settings()
+    message = str(excinfo.value)
+    assert "<unicode string>" not in message
+    # the parser's own location marks (line/column) now carry the path too
+    assert message.count("dev.yaml") >= 2
+
+
 def test_unreadable_file_is_reported_as_read_error(config_dir: Path):
     # a directory where the file should be: exists, but cannot be read (not FileNotFoundError)
     (config_dir / "dev.yaml").unlink()

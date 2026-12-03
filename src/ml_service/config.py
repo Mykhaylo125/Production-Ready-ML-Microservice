@@ -104,7 +104,10 @@ class Settings(BaseSettings):
 def _read_yaml(path: Path, allowed_keys: set[str]) -> dict[str, Any]:
     """Read one config file, raising ConfigError that names the file for every failure mode."""
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        # a file object, not a string: PyYAML then names the real path in its error marks
+        # instead of "<unicode string>"
+        with path.open(encoding="utf-8") as stream:
+            data = yaml.safe_load(stream) or {}
     except FileNotFoundError as exc:
         raise ConfigError(f"Missing config file: {path}") from exc
     except yaml.YAMLError as exc:
