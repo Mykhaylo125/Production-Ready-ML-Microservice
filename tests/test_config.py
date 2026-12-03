@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ def test_dev_and_prod_profiles_differ(monkeypatch: pytest.MonkeyPatch, config_di
     monkeypatch.setenv("APP_ENV", "prod")
     prod = get_settings()
 
+    assert (dev.app_env, prod.app_env) == ("dev", "prod")
     assert dev.logging.level == "DEBUG"
     assert prod.logging.level == "INFO"
     assert prod.logging.format == "json"
@@ -31,9 +33,45 @@ def test_dev_and_prod_profiles_differ(monkeypatch: pytest.MonkeyPatch, config_di
     assert prod.api.port == dev.api.port == 8000
 
 
+def test_defaults_to_dev_profile_and_local_configs_dir(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path
+):
+    # config_dir copied the YAML to <cwd>/configs, which is the default location
+    monkeypatch.delenv("CONFIG_DIR")
+    settings = get_settings()
+    assert settings.app_env == "dev"
+    assert settings.logging.level == "DEBUG"
+
+
+def test_settings_are_cached(config_dir: Path):
+    assert get_settings() is get_settings()
+
+
+def test_logs_active_profile(config_dir: Path, caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.INFO, logger="ml_service.config"):
+        get_settings()
+    assert "profile=dev" in caplog.text
+
+
 def test_env_var_overrides_yaml(monkeypatch: pytest.MonkeyPatch, config_dir: Path):
     monkeypatch.setenv("API__PORT", "9000")
     assert get_settings().api.port == 9000
+
+
+def test_dotenv_overrides_yaml_and_env_overrides_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+):
+    (tmp_path / ".env").write_text("API__PORT=9001\n")
+    assert get_settings().api.port == 9001
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("API__PORT", "9002")
+    assert get_settings().api.port == 9002
+
+
+def test_dotenv_selects_profile_and_ignores_unrelated_variables(tmp_path: Path, config_dir: Path):
+    (tmp_path / ".env").write_text("APP_ENV=prod\nSOMETHING_ELSE=1\n")
+    assert get_settings().app_env == "prod"
 
 
 def test_unknown_profile_fails(monkeypatch: pytest.MonkeyPatch, config_dir: Path):
@@ -42,31 +80,33 @@ def test_unknown_profile_fails(monkeypatch: pytest.MonkeyPatch, config_dir: Path
         get_settings()
 
 
-def test_missing_profile_file_fails(config_dir: Path):
-    (config_dir / "dev.yaml").unlink()
-    with pytest.raises(ConfigError, match=r"Missing config file.*dev\.yaml"):
+@pytest.mark.parametrize("name", ["default.yaml", "dev.yaml"])
+def test_missing_file_names_it(config_dir: Path, name: str):
+    (config_dir / name).unlink()
+    with pytest.raises(ConfigError, match=rf"Missing config file: .*{name}"):
         get_settings()
 
 
-def test_wrong_type_names_the_field(config_dir: Path):
-    (config_dir / "dev.yaml").write_text("api:\n  port: abc\n")
-    with pytest.raises(ConfigError, match=r"api\.port"):
+@pytest.mark.parametrize(
+    ("dev_yaml", "expected"),
+    [
+        ("api:\n  port: abc\n", r"api\.port"),
+        ("api:\n  port: 0\n", r"api\.port"),
+        ("api:\n  port: 65536\n", r"api\.port"),
+        ("logging:\n  level: LOUD\n", r"logging\.level"),
+        ("api:\n  api_key: hunter2\n", "api_key"),  # a secret pasted into YAML
+        ("loging:\n  level: DEBUG\n", r"dev\.yaml: unknown top-level key.*loging"),
+        ("app_env: prod\n", r"dev\.yaml: unknown top-level key.*app_env"),
+        ("api: [unclosed\n", r"Cannot read config file .*dev\.yaml"),
+        ("- a\n- b\n", r"dev\.yaml: top level must be a mapping, got list"),
+    ],
+)
+def test_invalid_profile_content_fails_clearly(config_dir: Path, dev_yaml: str, expected: str):
+    (config_dir / "dev.yaml").write_text(dev_yaml)
+    with pytest.raises(ConfigError, match=expected):
         get_settings()
 
 
-def test_secret_like_key_in_yaml_is_rejected(config_dir: Path):
-    (config_dir / "dev.yaml").write_text("api:\n  api_key: hunter2\n")
-    with pytest.raises(ConfigError, match="api_key"):
-        get_settings()
-
-
-def test_unknown_top_level_key_is_rejected(config_dir: Path):
-    (config_dir / "dev.yaml").write_text("loging:\n  level: DEBUG\n")
-    with pytest.raises(ConfigError, match="loging"):
-        get_settings()
-
-
-def test_malformed_yaml_fails(config_dir: Path):
-    (config_dir / "dev.yaml").write_text("api: [unclosed\n")
-    with pytest.raises(ConfigError, match="Malformed YAML"):
-        get_settings()
+def test_empty_profile_file_falls_back_to_default(config_dir: Path):
+    (config_dir / "dev.yaml").write_text("")
+    assert get_settings().logging.level == "INFO"
