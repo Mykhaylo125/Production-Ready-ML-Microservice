@@ -1,7 +1,6 @@
 import io
 import shutil
 import textwrap
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,39 +12,14 @@ from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ml_service.config import get_settings
 from ml_service.db.models import DatasetVersion, Intent, Prediction, Sample, Split
 from ml_service.db.repository import current_dataset_version, mark_dataset_version_loaded
-from ml_service.db.session import BUSY_TIMEOUT_MS, create_db_engine, session_scope
+from ml_service.db.session import BUSY_TIMEOUT_MS, session_scope
 from ml_service.db.types import UTCDateTime
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_TABLES = {"dataset_versions", "intents", "samples", "predictions"}
 INITIAL_REVISION = "3635f5be6825"
-
-
-@pytest.fixture
-def alembic_cfg(config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
-    # fresh DB file per test; env.py reads the URL from settings, so point settings at it
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DATABASE__PATH", str(tmp_path / "data" / "test.db"))
-    get_settings.cache_clear()
-    return Config(str(REPO_ROOT / "alembic.ini"))
-
-
-@pytest.fixture
-def raw_engine(alembic_cfg: Config) -> Iterator[Engine]:
-    # engine on a database that has no schema yet; tests decide which revision to migrate to
-    eng = create_db_engine(get_settings().database.path)
-    yield eng
-    eng.dispose()
-    get_settings.cache_clear()
-
-
-@pytest.fixture
-def engine(alembic_cfg: Config, raw_engine: Engine) -> Engine:
-    command.upgrade(alembic_cfg, "head")
-    return raw_engine
 
 
 def _version(version_hash: str = "a" * 64, row_count: int = 1) -> DatasetVersion:
