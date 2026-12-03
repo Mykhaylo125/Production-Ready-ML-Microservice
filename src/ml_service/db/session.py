@@ -1,6 +1,6 @@
 """Engine and session plumbing shared by ETL, training and the API."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from logging import getLogger
 from pathlib import Path
@@ -42,7 +42,7 @@ def create_db_engine(db_path: Path) -> Engine:
 
 
 @contextmanager
-def session_scope(engine: Engine) -> Iterator[Session]:
+def session_scope(engine: Engine) -> Generator[Session]:
     """Unit of work: Session.begin() commits if the block ends normally, rolls back if it raises.
 
     Do not call session.commit() inside the block; the transaction is already managed here.
