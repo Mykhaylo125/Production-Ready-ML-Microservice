@@ -43,7 +43,9 @@ def create_db_engine(db_path: Path) -> Engine:
 
 @contextmanager
 def session_scope(engine: Engine) -> Iterator[Session]:
-    """Unit of work: commit on success; on any error the Session context rolls back on exit."""
-    with Session(engine) as session:
+    """Unit of work: Session.begin() commits if the block ends normally, rolls back if it raises.
+
+    Do not call session.commit() inside the block; the transaction is already managed here.
+    """
+    with Session(engine) as session, session.begin():
         yield session
-        session.commit()
