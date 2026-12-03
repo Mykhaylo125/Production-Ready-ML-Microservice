@@ -3,6 +3,7 @@
 from logging.config import fileConfig
 
 from alembic import context
+from sqlalchemy import Connection
 
 from ml_service.config import get_settings
 from ml_service.db.models import Base
@@ -16,8 +17,9 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 # batch mode: SQLite cannot ALTER most things, so Alembic rebuilds the table (copy and rename).
-# Note for future batch migrations on tables referenced by foreign keys: SQLite then needs
-# PRAGMA foreign_keys=OFF for the duration, which the app engine turns ON by default.
+# The rebuild does DROP TABLE on the old one, which with foreign keys enforced first deletes its
+# rows and so cascades into child tables (or fails). run_migrations_online() therefore turns
+# enforcement off and verifies integrity afterwards instead.
 COMMON_OPTS = {"target_metadata": target_metadata, "render_as_batch": True, "compare_type": True}
 
 
@@ -33,13 +35,27 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _assert_no_foreign_key_violations(connection: Connection) -> None:
+    # with enforcement off during the migration, this is the only integrity check left
+    violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+    if violations:
+        raise RuntimeError(f"Migration left {len(violations)} foreign key violations: {violations}")
+
+
 def run_migrations_online() -> None:
     engine = create_db_engine(get_settings())
     try:
         with engine.connect() as connection:
+            # SQLite ignores this pragma inside a transaction, so it must come first. The
+            # connection is discarded afterwards, so enforcement never leaks to the app.
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            # end the transaction SQLAlchemy auto-began, or Alembic treats it as external and
+            # never commits its own version bookkeeping
+            connection.commit()
             context.configure(connection=connection, **COMMON_OPTS)
             with context.begin_transaction():
                 context.run_migrations()
+                _assert_no_foreign_key_violations(connection)
     finally:
         engine.dispose()
 
