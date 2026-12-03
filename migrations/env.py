@@ -8,6 +8,7 @@ from sqlalchemy import Connection
 from ml_service.config import get_settings
 from ml_service.db.models import Base
 from ml_service.db.session import create_db_engine, sqlite_url
+from ml_service.db.types import UTCDateTime
 
 config = context.config
 if config.config_file_name is not None:
@@ -20,11 +21,29 @@ target_metadata = Base.metadata
 # The rebuild does DROP TABLE on the old one, which with foreign keys enforced first deletes its
 # rows and so cascades into child tables (or fails). run_migrations_online() therefore turns
 # enforcement off and verifies integrity afterwards instead.
-COMMON_OPTS = {"target_metadata": target_metadata, "render_as_batch": True, "compare_type": True}
+
+
+def render_item(type_: str, obj: object, autogen_context: object) -> str | bool:
+    # UTCDateTime only converts in Python; migrations should say what the column is in the database
+    if type_ == "type" and isinstance(obj, UTCDateTime):
+        return "sa.DateTime()"
+    return False  # default rendering for everything else
+
+
+COMMON_OPTS = {
+    "target_metadata": target_metadata,
+    "render_as_batch": True,
+    "compare_type": True,
+    "render_item": render_item,
+}
 
 
 def run_migrations_offline() -> None:
-    """Emit SQL to stdout without connecting (alembic upgrade head --sql)."""
+    """Emit SQL to stdout without connecting (alembic upgrade <rev> --sql).
+
+    Limited on SQLite: a migration that rebuilds a table (batch mode) must reflect it from a
+    live database, so it cannot be rendered offline. Rehearse those on a copy of the database.
+    """
     context.configure(
         url=sqlite_url(get_settings().database.path),
         literal_binds=True,

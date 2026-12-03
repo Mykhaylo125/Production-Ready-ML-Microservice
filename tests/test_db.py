@@ -2,6 +2,7 @@ import io
 import shutil
 import textwrap
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -14,11 +15,13 @@ from sqlalchemy.orm import Session
 
 from ml_service.config import get_settings
 from ml_service.db.models import DatasetVersion, Intent, Prediction, Sample, Split
-from ml_service.db.repository import latest_dataset_version
+from ml_service.db.repository import current_dataset_version, mark_dataset_version_loaded
 from ml_service.db.session import BUSY_TIMEOUT_MS, create_db_engine, session_scope
+from ml_service.db.types import UTCDateTime
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_TABLES = {"dataset_versions", "intents", "samples", "predictions"}
+INITIAL_REVISION = "3635f5be6825"
 
 
 @pytest.fixture
@@ -31,12 +34,18 @@ def alembic_cfg(config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.fixture
-def engine(alembic_cfg: Config) -> Iterator[Engine]:
-    command.upgrade(alembic_cfg, "head")
+def raw_engine(alembic_cfg: Config) -> Iterator[Engine]:
+    # engine on a database that has no schema yet; tests decide which revision to migrate to
     eng = create_db_engine(get_settings().database.path)
     yield eng
     eng.dispose()
     get_settings.cache_clear()
+
+
+@pytest.fixture
+def engine(alembic_cfg: Config, raw_engine: Engine) -> Engine:
+    command.upgrade(alembic_cfg, "head")
+    return raw_engine
 
 
 def _version(version_hash: str = "a" * 64, row_count: int = 1) -> DatasetVersion:
@@ -117,13 +126,13 @@ def test_session_scope_rolls_back_on_error(engine: Engine):
     with pytest.raises(ValueError, match="boom"):
         _insert_then_fail(engine)
     with session_scope(engine) as session:
-        assert latest_dataset_version(session) is None
+        assert current_dataset_version(session) is None
 
 
 def test_deleting_a_version_cascades_to_its_samples(engine: Engine):
     _populate(engine)
     with session_scope(engine) as session:
-        session.delete(latest_dataset_version(session))
+        session.delete(current_dataset_version(session))
     with engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM samples")).scalar() == 0
         # intents are shared across versions and must survive
@@ -142,21 +151,126 @@ def test_prediction_below_threshold_has_no_intent(engine: Engine):
 
 
 def test_offline_mode_emits_sql_without_touching_the_database(alembic_cfg: Config, tmp_path: Path):
+    # only up to the first revision: later ones rebuild tables, which needs a live connection
     alembic_cfg.output_buffer = io.StringIO()
-    command.upgrade(alembic_cfg, "head", sql=True)
+    command.upgrade(alembic_cfg, INITIAL_REVISION, sql=True)
     sql = alembic_cfg.output_buffer.getvalue()
     assert "CREATE TABLE samples" in sql
     assert not (tmp_path / "data" / "test.db").exists()
 
 
-def test_latest_dataset_version(engine: Engine):
+def test_current_dataset_version_is_none_when_empty(engine: Engine):
     with session_scope(engine) as session:
-        assert latest_dataset_version(session) is None
-        session.add_all([_version("a" * 64), _version("b" * 64)])
+        assert current_dataset_version(session) is None
+
+
+def test_current_dataset_version_follows_loaded_at_not_id(engine: Engine):
+    old, new = _version("a" * 64), _version("b" * 64)
+    with session_scope(engine) as session:
+        session.add_all([old, new])
         session.flush()
-        latest = latest_dataset_version(session)
-        assert latest is not None
-        assert latest.version_hash == "b" * 64
+        assert current_dataset_version(session) is new  # inserted last
+
+        # re-ingesting the older data (rollback) must make it current again
+        mark_dataset_version_loaded(old)
+        session.flush()
+        assert current_dataset_version(session) is old
+
+
+def test_current_dataset_version_breaks_ties_by_insertion_order(engine: Engine):
+    same_moment = datetime(2026, 1, 1, tzinfo=UTC)
+    first, second = _version("a" * 64), _version("b" * 64)
+    first.loaded_at = second.loaded_at = same_moment
+    with session_scope(engine) as session:
+        session.add_all([first, second])
+        session.flush()
+        assert current_dataset_version(session) is second
+
+
+def test_timestamps_are_read_back_as_aware_utc(engine: Engine):
+    # an offset value is normalised to UTC on write, and tzinfo comes back on read
+    plus_two = datetime(2026, 1, 1, 12, 0, tzinfo=timezone(timedelta(hours=2)))
+    version = _version()
+    version.loaded_at = plus_two
+    with session_scope(engine) as session:
+        session.add(version)
+    with session_scope(engine) as session:
+        stored = current_dataset_version(session)
+        assert stored is not None
+        assert stored.loaded_at == plus_two
+        assert stored.loaded_at.tzinfo is UTC
+        assert stored.loaded_at.hour == 10
+        assert stored.created_at.tzinfo is UTC  # the application default, also aware
+
+
+def test_naive_datetime_is_rejected():
+    with pytest.raises(ValueError, match="Naive datetime"):
+        UTCDateTime().process_bind_param(datetime(2026, 1, 1), dialect=None)  # pyright: ignore[reportArgumentType]
+
+
+def _seed_initial_schema(engine: Engine) -> None:
+    """Rows written the way revision 1 did: SQLite fills created_at through its default."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO dataset_versions (id, version_hash, source_name, source_revision,"
+                " row_count) VALUES (1, :h, 'banking77', 'rev1', 3)"
+            ),
+            {"h": "a" * 64},
+        )
+        conn.execute(text("INSERT INTO intents (id, name) VALUES (0, 'card_arrival')"))
+        conn.execute(
+            text(
+                "INSERT INTO samples (dataset_version_id, text, intent_id, split)"
+                " VALUES (1, 'a', 0, 'train'), (1, 'b', 0, 'train'), (1, 'c', 0, 'val')"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO predictions (request_id, input_text, intent_id, confidence,"
+                " model_version) VALUES ('r', 't', 0, 0.9, '1')"
+            )
+        )
+
+
+def test_timestamp_migration_upgrades_a_populated_database(raw_engine: Engine, alembic_cfg: Config):
+    command.upgrade(alembic_cfg, INITIAL_REVISION)
+    _seed_initial_schema(raw_engine)
+
+    command.upgrade(alembic_cfg, "head")
+
+    with raw_engine.connect() as conn:
+        # the child rows of the rebuilt parent table survive
+        assert conn.execute(text("SELECT count(*) FROM samples")).scalar() == 3
+        assert conn.execute(text("SELECT count(*) FROM predictions")).scalar() == 1
+        assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+        # an existing version counts as loaded when it was created
+        created, loaded = conn.execute(
+            text("SELECT created_at, loaded_at FROM dataset_versions")
+        ).one()
+        assert loaded == created
+    inspector = inspect(raw_engine)
+    for table in ("dataset_versions", "predictions"):
+        created_col = next(c for c in inspector.get_columns(table) if c["name"] == "created_at")
+        assert created_col["default"] is None  # timestamps are now set by the application
+    loaded_col = next(
+        c for c in inspector.get_columns("dataset_versions") if c["name"] == "loaded_at"
+    )
+    assert loaded_col["nullable"] is False
+
+
+def test_timestamp_migration_downgrade_keeps_rows(raw_engine: Engine, alembic_cfg: Config):
+    command.upgrade(alembic_cfg, INITIAL_REVISION)
+    _seed_initial_schema(raw_engine)
+    command.upgrade(alembic_cfg, "head")
+
+    command.downgrade(alembic_cfg, INITIAL_REVISION)
+
+    with raw_engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM samples")).scalar() == 3
+        assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+    columns = {c["name"] for c in inspect(raw_engine).get_columns("dataset_versions")}
+    assert "loaded_at" not in columns
 
 
 def _config_with_extra_migration(alembic_cfg: Config, tmp_path: Path, upgrade_body: str) -> Config:

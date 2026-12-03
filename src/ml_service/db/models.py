@@ -3,7 +3,7 @@
 Tables written by ETL: dataset_versions, intents, samples. Written by the API: predictions.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 
 from sqlalchemy import (
@@ -14,9 +14,10 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from ml_service.db.types import UTCDateTime
 
 # explicit names: SQLite batch migrations (copy-and-rename) can only drop/alter named constraints
 NAMING_CONVENTION = {
@@ -30,6 +31,8 @@ NAMING_CONVENTION = {
 
 class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
+    # every Mapped[datetime] column becomes timezone-aware UTC; plain DateTime cannot sneak in
+    type_annotation_map = {datetime: UTCDateTime}  # noqa: RUF012 (SQLAlchemy's documented form)
 
 
 class Split(StrEnum):
@@ -38,9 +41,13 @@ class Split(StrEnum):
     TEST = "test"
 
 
-def _created_at() -> Mapped[datetime]:
-    # UTC: SQLite has no timezone-aware type, so the value is stored without a zone
-    return mapped_column(server_default=func.now())
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _timestamp() -> Mapped[datetime]:
+    # set by the application, not by SQLite's CURRENT_TIMESTAMP: one clock, microsecond precision
+    return mapped_column(default=_utc_now)
 
 
 class DatasetVersion(Base):
@@ -53,7 +60,9 @@ class DatasetVersion(Base):
     source_name: Mapped[str]
     source_revision: Mapped[str]
     row_count: Mapped[int]
-    created_at: Mapped[datetime] = _created_at()
+    created_at: Mapped[datetime] = _timestamp()
+    # last time ETL (re)loaded this version; the newest one is the "current" dataset (repository.py)
+    loaded_at: Mapped[datetime] = _timestamp()
 
 
 class Intent(Base):
@@ -96,4 +105,4 @@ class Prediction(Base):
     intent_id: Mapped[int | None] = mapped_column(ForeignKey("intents.id"))
     confidence: Mapped[float]
     model_version: Mapped[str]
-    created_at: Mapped[datetime] = _created_at()
+    created_at: Mapped[datetime] = _timestamp()
