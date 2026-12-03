@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 from logging import getLogger
 
-from sqlalchemy import Engine, func, insert, select
+from sqlalchemy import Engine, insert, select, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from ml_service.db.models import DatasetVersion, Intent, Sample
@@ -14,6 +15,9 @@ from ml_service.etl.transform import CleanDataset
 from ml_service.etl.versioning import compute_version_hash, short_hash
 
 logger = getLogger(__name__)
+
+# (split, label id, text): the identity of one sample, as hashed by compute_version_hash
+SampleKey = tuple[str, int, str]
 
 
 @dataclass(frozen=True)
@@ -27,35 +31,85 @@ class LoadResult:
 def load_dataset(
     engine: Engine, dataset: CleanDataset, *, source_name: str, source_revision: str
 ) -> LoadResult:
-    """Insert the dataset as a new version, or just mark it current if it is already stored.
+    """Insert the dataset as a new version, or verify and re-mark it if it is already stored.
 
     One transaction: a crash mid-load rolls everything back, so there is never a half-loaded
-    version. Running twice cannot duplicate rows because the version is looked up by the hash of
-    its content (also UNIQUE in the schema, which makes the loser of a concurrent race fail
-    instead of duplicating).
+    version. It starts with BEGIN IMMEDIATE, so concurrent ETL runs queue for the write lock
+    (up to the busy timeout) instead of racing; the second one then finds the committed version
+    and takes the "already loaded" path. The UNIQUE hash column stays as a last line of defence.
     """
     version_hash = compute_version_hash(dataset)
-    with session_scope(engine) as session:
-        existing = session.scalars(
-            select(DatasetVersion).where(DatasetVersion.version_hash == version_hash)
-        ).one_or_none()
-        if existing is not None:
-            return _refresh_loaded_version(session, existing)
-        return _insert_version(session, dataset, version_hash, source_name, source_revision)
-
-
-def _refresh_loaded_version(session: Session, version: DatasetVersion) -> LoadResult:
-    stored = session.scalar(
-        select(func.count()).select_from(Sample).where(Sample.dataset_version_id == version.id)
-    )
-    if stored != version.row_count:
+    try:
+        with session_scope(engine) as session:
+            # first statement of the transaction: takes the write lock before the lookup below
+            session.execute(text("BEGIN IMMEDIATE"))
+            existing = session.scalars(
+                select(DatasetVersion).where(DatasetVersion.version_hash == version_hash)
+            ).one_or_none()
+            if existing is not None:
+                return _verify_and_refresh(session, existing, dataset, source_name, source_revision)
+            return _insert_version(session, dataset, version_hash, source_name, source_revision)
+    except (IntegrityError, OperationalError) as exc:
         raise EtlError(
-            f"Version {short_hash(version.version_hash)} has {stored} samples but "
-            f"row_count={version.row_count}; the database is inconsistent, investigate first"
+            f"The database rejected the load of version {short_hash(version_hash)} "
+            f"({type(exc.orig).__name__}: {exc.orig}); another process may hold the write lock "
+            "or the dataset violates the schema"
+        ) from exc
+
+
+def _verify_and_refresh(
+    session: Session,
+    version: DatasetVersion,
+    dataset: CleanDataset,
+    source_name: str,
+    source_revision: str,
+) -> LoadResult:
+    """The hash promises identical content; check the database still keeps that promise."""
+    _check_stored_content(session, version, dataset)
+    if (version.source_name, version.source_revision) != (source_name, source_revision):
+        # not an error: identical cleaned data from a newer upstream revision is the same version,
+        # and the row keeps the provenance of the run that first stored it
+        logger.warning(
+            "Version %s was first stored from %s@%s; this run read %s@%s with identical content",
+            short_hash(version.version_hash),
+            version.source_name,
+            version.source_revision,
+            source_name,
+            source_revision,
         )
     mark_dataset_version_loaded(version)
     logger.info("Dataset version %s already loaded, skipped", short_hash(version.version_hash))
     return LoadResult(version.version_hash, version.id, version.row_count, inserted=False)
+
+
+def _check_stored_content(session: Session, version: DatasetVersion, dataset: CleanDataset) -> None:
+    short = short_hash(version.version_hash)
+    if version.row_count != len(dataset.rows):
+        raise EtlError(
+            f"Version {short} records row_count={version.row_count} but the dataset has "
+            f"{len(dataset.rows)} rows; the database is inconsistent, investigate first"
+        )
+    stored = {
+        (split, intent_id, sample_text)
+        for split, intent_id, sample_text in session.execute(
+            select(Sample.split, Sample.intent_id, Sample.text).where(
+                Sample.dataset_version_id == version.id
+            )
+        )
+    }
+    expected = {(row.split.value, row.label_id, row.text) for row in dataset.rows}
+    if stored != expected:
+        missing, unexpected = expected - stored, stored - expected
+        raise EtlError(
+            f"Stored samples of version {short} differ from its content: {len(missing)} missing, "
+            f"{len(unexpected)} unexpected (e.g. missing {_example(missing)}, unexpected "
+            f"{_example(unexpected)}); the database is corrupted, investigate first"
+        )
+    _check_intent_names(_stored_intents(session), dataset.label_names)
+
+
+def _example(keys: set[SampleKey]) -> str:
+    return repr(min(keys)) if keys else "none"
 
 
 def _insert_version(
@@ -92,14 +146,23 @@ def _insert_version(
     return LoadResult(version_hash, version.id, len(dataset.rows), inserted=True)
 
 
-def _upsert_intents(session: Session, label_names: dict[int, str]) -> None:
-    stored = {intent.id: intent.name for intent in session.scalars(select(Intent))}
+def _stored_intents(session: Session) -> dict[int, str]:
+    return {intent.id: intent.name for intent in session.scalars(select(Intent))}
+
+
+def _check_intent_names(stored: dict[int, str], label_names: dict[int, str]) -> None:
     for label_id, name in label_names.items():
-        if label_id not in stored:
-            session.add(Intent(id=label_id, name=name))
-        elif stored[label_id] != name:
+        if label_id in stored and stored[label_id] != name:
             # intents are shared by all versions; renaming one silently would rewrite history
             raise EtlError(
                 f"Intent {label_id} is stored as {stored[label_id]!r} but this dataset calls it "
                 f"{name!r}; refusing to rename"
             )
+
+
+def _upsert_intents(session: Session, label_names: dict[int, str]) -> None:
+    stored = _stored_intents(session)
+    _check_intent_names(stored, label_names)
+    for label_id, name in label_names.items():
+        if label_id not in stored:
+            session.add(Intent(id=label_id, name=name))
