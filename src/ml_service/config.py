@@ -68,6 +68,14 @@ class MlflowSettings(_Section):
     experiment_name: str
 
 
+class EtlSettings(_Section):
+    dataset_name: str
+    # a commit SHA, not a branch: the same config always downloads the same bytes
+    dataset_revision: str = Field(min_length=7)
+    val_fraction: float = Field(gt=0, lt=1)
+    seed: int
+
+
 class _Bootstrap(BaseSettings):
     """Reads only what decides which YAML files to load (APP_ENV, CONFIG_DIR)."""
 
@@ -88,6 +96,7 @@ class Settings(BaseSettings):
     logging: LoggingSettings
     database: DatabaseSettings
     mlflow: MlflowSettings
+    etl: EtlSettings
 
     @classmethod
     def settings_customise_sources(

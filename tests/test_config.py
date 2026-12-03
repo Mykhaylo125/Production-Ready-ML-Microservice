@@ -159,3 +159,18 @@ def test_unreadable_file_is_reported_as_read_error(config_dir: Path):
 def test_empty_profile_file_falls_back_to_default(config_dir: Path):
     (config_dir / "dev.yaml").write_text("")
     assert get_settings().logging.level == "INFO"
+
+
+def test_etl_section_is_loaded_with_a_pinned_revision(config_dir: Path):
+    etl = get_settings().etl
+    assert etl.dataset_name == "PolyAI/banking77"
+    assert len(etl.dataset_revision) == 40  # a full commit SHA, never a moving branch name
+
+
+@pytest.mark.parametrize("fraction", [0, 1, 1.5])
+def test_etl_val_fraction_must_be_strictly_between_0_and_1(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path, fraction: float
+):
+    monkeypatch.setenv("ETL__VAL_FRACTION", str(fraction))
+    with pytest.raises(ConfigError, match=r"etl\.val_fraction"):
+        get_settings()
