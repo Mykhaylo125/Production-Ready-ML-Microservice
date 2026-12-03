@@ -124,6 +124,9 @@ def _read_yaml(path: Path, allowed_keys: set[str]) -> dict[str, Any]:
             data = yaml.safe_load(stream) or {}
     except FileNotFoundError as exc:
         raise ConfigError(f"Missing config file: {path}") from exc
+    except UnicodeDecodeError as exc:
+        # a ValueError, not an OSError, so it needs its own clause to still name the file
+        raise ConfigError(f"Config file {path} is not valid UTF-8: {exc}") from exc
     except yaml.YAMLError as exc:
         raise ConfigError(f"Malformed YAML in {path}: {exc}") from exc
     except OSError as exc:

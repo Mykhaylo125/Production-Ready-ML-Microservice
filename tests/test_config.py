@@ -135,6 +135,12 @@ def test_malformed_yaml_error_names_the_real_file_not_a_placeholder(config_dir: 
     assert message.count("dev.yaml") >= 2
 
 
+def test_non_utf8_file_is_reported_as_config_error(config_dir: Path):
+    (config_dir / "dev.yaml").write_bytes(b"logging:\n  level: \xff\xfe\n")
+    with pytest.raises(ConfigError, match=r"dev\.yaml is not valid UTF-8"):
+        get_settings()
+
+
 def test_missing_required_key_fails_at_startup(config_dir: Path):
     # values live only in YAML, so dropping one must fail loudly instead of using a hidden default
     (config_dir / "default.yaml").write_text("api:\n  host: 127.0.0.1\n  port: 8000\n")
