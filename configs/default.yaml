@@ -1,0 +1,19 @@
+#Shared, non-secret settings. Profile files (dev.yaml / prod.yaml) override only what differs.
+#Secrets never go here: use .env (see .env.example).
+api:
+  host: 127.0.0.1
+  port: 8000
+
+model:
+  name: distilbert-base-uncased #placeholder until the base model is chosen
+
+logging:
+  level: INFO
+  format: text
+
+database:
+  path: data/app.db
+
+mlflow:
+  tracking_uri: http://localhost:5000
+  experiment_name: ml-service
