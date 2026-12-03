@@ -16,3 +16,29 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 #dist name differs from the import package, so uv_build needs it spelled out
 module-name = "ml_service"
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.7.0",
+    "pyright>=1.1.414",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+#SIM and PERF left out on purpose: their suggestions are often subjective
+select = ["E", "W", "F", "I", "B", "UP", "C4", "N", "S", "PT", "LOG", "G", "T20", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"] #assert is the pytest idiom
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.pyright]
+typeCheckingMode = "standard"
+include = ["src", "tests"]
+venvPath = "."
+venv = ".venv" #lets pyright resolve uv's environment
