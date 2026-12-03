@@ -8,7 +8,7 @@ from logging import getLogger
 from sqlalchemy import Engine, inspect
 
 from ml_service.config import EtlSettings, Settings
-from ml_service.db.models import DatasetVersion, Split
+from ml_service.db.models import Base, DatasetVersion, Intent, Sample, Split
 from ml_service.db.session import create_db_engine
 from ml_service.etl.errors import EtlError
 from ml_service.etl.extract import extract_dataset
@@ -75,9 +75,27 @@ def _run_stages(engine: Engine, cfg: EtlSettings) -> LoadResult:
 
 
 def _require_schema(engine: Engine) -> None:
-    # ETL never creates tables itself: the schema belongs to Alembic
-    if not inspect(engine).has_table(DatasetVersion.__tablename__):
-        raise EtlError("Database schema is missing: run `alembic upgrade head` before the ETL")
+    """Every table and column ETL writes must exist, so a partly applied migration is caught here.
+
+    ETL never creates tables itself: the schema belongs to Alembic. Derived from the ORM models
+    rather than hard-coded, so it cannot drift from them.
+    """
+    inspector = inspect(engine)
+    missing: list[str] = []
+    for model in (DatasetVersion, Intent, Sample):
+        table = Base.metadata.tables[model.__tablename__]
+        if not inspector.has_table(table.name):
+            missing.append(table.name)
+            continue
+        present = {column["name"] for column in inspector.get_columns(table.name)}
+        missing += [
+            f"{table.name}.{column.name}" for column in table.columns if column.name not in present
+        ]
+    if missing:
+        raise EtlError(
+            f"Database schema is missing or outdated ({', '.join(missing)}): "
+            "run `alembic upgrade head` before the ETL"
+        )
 
 
 def _log_steps(steps: list[StepStats]) -> None:

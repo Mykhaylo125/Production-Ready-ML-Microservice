@@ -1,6 +1,8 @@
 import logging
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import Engine, func, select
 
 from ml_service.config import get_settings
@@ -59,7 +61,16 @@ def test_run_etl_logs_counts_balance_timing_and_outcome(
 
 
 def test_run_etl_fails_clearly_when_migrations_were_not_applied(raw_engine: Engine):
-    with pytest.raises(EtlError, match="alembic upgrade head"):
+    with pytest.raises(
+        EtlError, match=r"missing or outdated \(dataset_versions, intents, samples\)"
+    ):
+        pipeline.run_etl(get_settings())
+
+
+def test_run_etl_detects_a_partially_migrated_schema(alembic_cfg: Config, raw_engine: Engine):
+    # the initial revision has every table but not dataset_versions.loaded_at (added afterwards)
+    command.upgrade(alembic_cfg, "3635f5be6825")
+    with pytest.raises(EtlError, match=r"dataset_versions\.loaded_at.*alembic upgrade head"):
         pipeline.run_etl(get_settings())
 
 
