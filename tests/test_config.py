@@ -16,17 +16,6 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     get_settings.cache_clear()
 
 
-@pytest.fixture
-def config_dir(tmp_path: Path, repo_configs: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    # copy of the real configs that tests can break on purpose
-    target = tmp_path / "configs"
-    target.mkdir()
-    for f in repo_configs.glob("*.yaml"):
-        (target / f.name).write_text(f.read_text())
-    monkeypatch.setenv("CONFIG_DIR", str(target))
-    return target
-
-
 def test_dev_and_prod_profiles_differ(monkeypatch: pytest.MonkeyPatch, config_dir: Path):
     monkeypatch.setenv("APP_ENV", "dev")
     dev = get_settings()
