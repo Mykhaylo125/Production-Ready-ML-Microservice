@@ -4,6 +4,11 @@ Non-secret settings live in YAML (configs/default.yaml + configs/<APP_ENV>.yaml,
 Precedence, highest first: environment variables > .env > YAML. Values exist only in YAML (no
 duplicated defaults in code), so a missing key fails at startup. Everything else in the codebase
 calls get_settings() instead of reading os.environ.
+
+Paths: committed defaults do not depend on the working directory (the default config directory is
+<project root>/configs, and a relative database.path written in YAML is anchored to the project
+root). Anything set explicitly (CONFIG_DIR, DATABASE__PATH, .env) is relative to the working
+directory, like any shell argument. Containers should set absolute values.
 """
 
 from functools import lru_cache, reduce
@@ -26,6 +31,9 @@ logger = getLogger(__name__)
 AppEnv = Literal["dev", "prod"]
 DEFAULT_APP_ENV: AppEnv = "dev"
 ENV_FILE = ".env"
+# config.py lives in <root>/src/ml_service/; Docker images set CONFIG_DIR explicitly instead
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG_DIR = PROJECT_ROOT / "configs"
 
 
 class ConfigError(Exception):
@@ -66,7 +74,7 @@ class _Bootstrap(BaseSettings):
     model_config = SettingsConfigDict(env_file=ENV_FILE, extra="ignore")
 
     app_env: AppEnv = DEFAULT_APP_ENV
-    config_dir: Path = Path("configs")
+    config_dir: Path = DEFAULT_CONFIG_DIR
 
 
 class Settings(BaseSettings):
@@ -90,23 +98,35 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        boot = _Bootstrap()
-        files = [boot.config_dir / "default.yaml", boot.config_dir / f"{boot.app_env}.yaml"]
         # app_env picks the file, so it is not a YAML key
         allowed_keys = set(settings_cls.model_fields) - {"app_env"}
-        yaml_data = reduce(_deep_merge, (_read_yaml(f, allowed_keys) for f in files))
-        logger.info("Loading config profile=%s files=%s", boot.app_env, [str(f) for f in files])
+        yaml_data = _load_profile(_Bootstrap(), allowed_keys)
         yaml_source = InitSettingsSource(settings_cls, init_kwargs=yaml_data)
         # order = priority, highest first
         return init_settings, env_settings, dotenv_settings, yaml_source
 
 
+def _load_profile(boot: _Bootstrap, allowed_keys: set[str]) -> dict[str, Any]:
+    """default.yaml with the active profile's file merged on top, as one validated mapping."""
+    files = [boot.config_dir / "default.yaml", boot.config_dir / f"{boot.app_env}.yaml"]
+    # logged before reading, so a failing file still shows which profile and files were intended
+    logger.info("Loading config profile=%s files=%s", boot.app_env, [str(f) for f in files])
+    merged = reduce(_deep_merge, (_read_yaml(f, allowed_keys) for f in files))
+    return _anchor_paths(merged)
+
+
 def _read_yaml(path: Path, allowed_keys: set[str]) -> dict[str, Any]:
     """Read one config file, raising ConfigError that names the file for every failure mode."""
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        # a file object, not a string: PyYAML then names the real path in its error marks
+        # instead of "<unicode string>"
+        with path.open(encoding="utf-8") as stream:
+            data = yaml.safe_load(stream) or {}
     except FileNotFoundError as exc:
         raise ConfigError(f"Missing config file: {path}") from exc
+    except UnicodeDecodeError as exc:
+        # a ValueError, not an OSError, so it needs its own clause to still name the file
+        raise ConfigError(f"Config file {path} is not valid UTF-8: {exc}") from exc
     except yaml.YAMLError as exc:
         raise ConfigError(f"Malformed YAML in {path}: {exc}") from exc
     except OSError as exc:
@@ -130,6 +150,15 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
         else:
             merged[key] = value
     return merged
+
+
+def _anchor_paths(data: dict[str, Any]) -> dict[str, Any]:
+    """Make a relative database.path from YAML relative to the project root, not the cwd."""
+    database = data.get("database")
+    # non-string values are left for pydantic to reject with a field-level message
+    if isinstance(database, dict) and isinstance(database.get("path"), str):
+        return {**data, "database": {**database, "path": str(PROJECT_ROOT / database["path"])}}
+    return data
 
 
 def _format_errors(exc: ValidationError) -> str:
