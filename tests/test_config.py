@@ -97,13 +97,21 @@ def test_missing_file_names_it(config_dir: Path, name: str):
         ("api:\n  api_key: hunter2\n", "api_key"),  # a secret pasted into YAML
         ("loging:\n  level: DEBUG\n", r"dev\.yaml: unknown top-level key.*loging"),
         ("app_env: prod\n", r"dev\.yaml: unknown top-level key.*app_env"),
-        ("api: [unclosed\n", r"Cannot read config file .*dev\.yaml"),
+        ("api: [unclosed\n", r"Malformed YAML in .*dev\.yaml"),
         ("- a\n- b\n", r"dev\.yaml: top level must be a mapping, got list"),
     ],
 )
 def test_invalid_profile_content_fails_clearly(config_dir: Path, dev_yaml: str, expected: str):
     (config_dir / "dev.yaml").write_text(dev_yaml)
     with pytest.raises(ConfigError, match=expected):
+        get_settings()
+
+
+def test_unreadable_file_is_reported_as_read_error(config_dir: Path):
+    # a directory where the file should be: exists, but cannot be read (not FileNotFoundError)
+    (config_dir / "dev.yaml").unlink()
+    (config_dir / "dev.yaml").mkdir()
+    with pytest.raises(ConfigError, match=r"Cannot read config file .*dev\.yaml"):
         get_settings()
 
 
