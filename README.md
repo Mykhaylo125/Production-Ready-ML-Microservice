@@ -32,6 +32,8 @@ Copy `.env.example` to `.env` and fill in values when configuration lands (stage
 ```text
 src/ml_service/   application code (src layout: imports always hit the installed package)
 configs/          YAML runtime configuration (default + per-profile overrides)
+migrations/       Alembic migrations: the only place the database schema is defined
+alembic.ini       Alembic settings (the database URL comes from the app config, not from here)
 tests/            test suite
 .pre-commit-config.yaml  commit-time checks (ruff, pyright)
 .github/pull_request_template.md  PR description structure
@@ -88,6 +90,40 @@ configs/prod.yaml      overrides for the prod profile (e.g. JSON logs, listen on
 cp .env.example .env
 APP_ENV=prod uv run python -c "from ml_service.config import get_settings; print(get_settings())"
 ```
+
+## Data layer
+
+One SQLite database (`database.path` in the config, default `data/app.db`) accessed through SQLAlchemy 2.0. The schema exists only as Alembic migrations in `migrations/`; nothing calls `create_all()`.
+
+```bash
+uv run alembic upgrade head                            # create / update the schema
+uv run alembic revision --autogenerate -m "add x"      # draft a migration after editing db/models.py, then review it
+uv run alembic downgrade -1                            # undo the last migration
+uv run alembic check                                   # fails if models and migrations disagree
+```
+
+| Table | Written by | Purpose |
+|---|---|---|
+| `dataset_versions` | ETL | One row per distinct cleaned dataset: `version_hash` (SHA-256, unique), source name and revision, row count, `created_at` (first ingest) and `loaded_at` (last time ETL loaded it, including idempotent re-runs). Fine-tuning references the hash. The **current** version is the one with the newest `loaded_at` (ties: highest `id`), not simply the highest `id`, so re-loading an older version makes it current again. |
+| `intents` | ETL | The 77 intent labels. `id` is the dataset's label id, so a model output index maps straight to a row. |
+| `samples` | ETL | Cleaned examples: `dataset_version_id`, `text`, `intent_id`, `split` (`train`, `val` or `test`, enforced by a CHECK constraint). `(dataset_version_id, text)` is unique, so duplicates are impossible even if the transform misses one. |
+| `predictions` | API | One row per served prediction: `request_id`, `input_text`, `intent_id` (NULL when the answer was `unknown`), `confidence`, `model_version`, `created_at`. |
+
+```text
+dataset_versions 1 --- * samples * --- 1 intents 1 --- * predictions
+```
+
+Migrations run in SQLite batch mode (the table is rebuilt by copy-and-rename). `migrations/env.py` turns foreign-key enforcement off during a migration, because dropping the old table would otherwise cascade-delete child rows, and then fails the migration if `PRAGMA foreign_key_check` finds any violation. Tests cover this with populated tables.
+
+**Timestamps** are set by the application as timezone-aware UTC (not SQLite's `CURRENT_TIMESTAMP`). They are stored as naive UTC because SQLite has no zone type, and the `UTCDateTime` column type returns them as aware UTC and rejects naive values on write, so local time can never be stored by accident.
+
+Every connection sets `foreign_keys=ON` (SQLite ignores foreign keys by default), `journal_mode=WAL`, `busy_timeout=5000` and `synchronous=NORMAL`.
+
+**Who accesses the database.** ETL is the only writer of `dataset_versions`, `intents` and `samples`; the API is the only writer of `predictions`; training only reads. WAL lets readers run while one writer commits, but SQLite still has a single writer at a time, so transactions stay short. The migration step runs before any of them.
+
+**Persistence.** Under Docker Compose the database file lives in a named volume mounted into the containers that need it, so it survives container re-creation. Use a named volume, not a bind mount from the host: WAL needs shared memory between processes and does not work reliably on network or virtualized host filesystems. Deleting the volume deletes the data; rebuild it with `alembic upgrade head` and the ETL job.
+
+**Database location.** `database.path` in `configs/default.yaml` (`data/app.db`) is anchored to the project root, so the same file is used whichever directory you run `alembic` from. Override it with an absolute `DATABASE__PATH` (containers should); a relative override is relative to the current directory (see Configuration).
 
 ## Dependencies
 
