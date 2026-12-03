@@ -3,14 +3,14 @@ from pathlib import Path
 
 import pytest
 
-from ml_service.config import ConfigError, get_settings
+from ml_service.config import PROJECT_ROOT, ConfigError, get_settings
 
 
 @pytest.fixture(autouse=True)
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # run from an empty dir so a developer's real .env is never read, and start from a clean env
     monkeypatch.chdir(tmp_path)
-    for var in ("APP_ENV", "CONFIG_DIR", "API__PORT"):
+    for var in ("APP_ENV", "CONFIG_DIR", "API__PORT", "DATABASE__PATH"):
         monkeypatch.delenv(var, raising=False)
     get_settings.cache_clear()
     yield
@@ -33,14 +33,31 @@ def test_dev_and_prod_profiles_differ(monkeypatch: pytest.MonkeyPatch, config_di
     assert prod.api.port == dev.api.port == 8000
 
 
-def test_defaults_to_dev_profile_and_local_configs_dir(
-    monkeypatch: pytest.MonkeyPatch, config_dir: Path
-):
-    # config_dir copied the YAML to <cwd>/configs, which is the default location
-    monkeypatch.delenv("CONFIG_DIR")
+def test_defaults_to_dev_profile_and_repo_configs_regardless_of_cwd():
+    # isolated_env runs from an empty temp dir with CONFIG_DIR unset: nothing is found via cwd
     settings = get_settings()
     assert settings.app_env == "dev"
     assert settings.logging.level == "DEBUG"
+    assert settings.database.path == PROJECT_ROOT / "data" / "app.db"
+
+
+def test_relative_yaml_database_path_is_anchored_to_project_root_not_config_dir(config_dir: Path):
+    # config_dir is a copy under tmp_path, yet the path must not follow it or the cwd
+    assert get_settings().database.path == PROJECT_ROOT / "data" / "app.db"
+
+
+def test_absolute_yaml_database_path_is_left_alone(tmp_path: Path, config_dir: Path):
+    absolute = tmp_path / "elsewhere" / "x.db"
+    (config_dir / "dev.yaml").write_text(f"database:\n  path: {absolute}\n")
+    assert get_settings().database.path == absolute
+
+
+def test_database_path_from_env_is_taken_as_given(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path
+):
+    # explicit values behave like shell arguments: a relative one stays relative to the cwd
+    monkeypatch.setenv("DATABASE__PATH", "other/x.db")
+    assert get_settings().database.path == Path("other/x.db")
 
 
 def test_settings_are_cached(config_dir: Path):
