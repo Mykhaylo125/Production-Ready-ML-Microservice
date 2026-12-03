@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# MacOS
+.DS_Store
+
+# Local context file for agentic harness
+/context
+
+# Local personal notes for the agentic harness
+CLAUDE.local.md
