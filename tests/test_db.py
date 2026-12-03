@@ -1,3 +1,4 @@
+import io
 import shutil
 import textwrap
 from collections.abc import Iterator
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Session
 from ml_service.config import get_settings
 from ml_service.db.models import DatasetVersion, Intent, Prediction, Sample, Split
 from ml_service.db.repository import latest_dataset_version
-from ml_service.db.session import create_db_engine, session_scope
+from ml_service.db.session import BUSY_TIMEOUT_MS, create_db_engine, session_scope
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_TABLES = {"dataset_versions", "intents", "samples", "predictions"}
@@ -72,6 +73,7 @@ def test_connection_pragmas(engine: Engine):
     with engine.connect() as conn:
         assert conn.execute(text("PRAGMA journal_mode")).scalar() == "wal"
         assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+        assert conn.execute(text("PRAGMA busy_timeout")).scalar() == BUSY_TIMEOUT_MS
 
 
 def test_foreign_key_is_enforced(engine: Engine):
@@ -102,6 +104,49 @@ def test_duplicate_text_within_a_version_is_rejected(engine: Engine):
     ]
     with pytest.raises(IntegrityError), session_scope(engine) as session:
         session.add_all(samples)
+
+
+def _insert_then_fail(engine: Engine) -> None:
+    with session_scope(engine) as session:
+        session.add(_version())
+        session.flush()  # the row exists inside the transaction before the error
+        raise ValueError("boom")
+
+
+def test_session_scope_rolls_back_on_error(engine: Engine):
+    with pytest.raises(ValueError, match="boom"):
+        _insert_then_fail(engine)
+    with session_scope(engine) as session:
+        assert latest_dataset_version(session) is None
+
+
+def test_deleting_a_version_cascades_to_its_samples(engine: Engine):
+    _populate(engine)
+    with session_scope(engine) as session:
+        session.delete(latest_dataset_version(session))
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM samples")).scalar() == 0
+        # intents are shared across versions and must survive
+        assert conn.execute(text("SELECT count(*) FROM intents")).scalar() == 1
+
+
+def test_prediction_below_threshold_has_no_intent(engine: Engine):
+    with session_scope(engine) as session:
+        session.add(
+            Prediction(
+                request_id="r", input_text="t", intent_id=None, confidence=0.2, model_version="1"
+            )
+        )
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT intent_id FROM predictions")).scalar() is None
+
+
+def test_offline_mode_emits_sql_without_touching_the_database(alembic_cfg: Config, tmp_path: Path):
+    alembic_cfg.output_buffer = io.StringIO()
+    command.upgrade(alembic_cfg, "head", sql=True)
+    sql = alembic_cfg.output_buffer.getvalue()
+    assert "CREATE TABLE samples" in sql
+    assert not (tmp_path / "data" / "test.db").exists()
 
 
 def test_latest_dataset_version(engine: Engine):
