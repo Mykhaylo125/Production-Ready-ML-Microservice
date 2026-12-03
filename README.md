@@ -121,7 +121,7 @@ Every connection sets `foreign_keys=ON` (SQLite ignores foreign keys by default)
 
 **Persistence.** Under Docker Compose the database file lives in a named volume mounted into the containers that need it, so it survives container re-creation. Use a named volume, not a bind mount from the host: WAL needs shared memory between processes and does not work reliably on network or virtualized host filesystems. Deleting the volume deletes the data; rebuild it with `alembic upgrade head` and the ETL job.
 
-**Paths are relative to the working directory** by default (`configs/`, `data/app.db`). When running from elsewhere, set `CONFIG_DIR` and `DATABASE__PATH` to absolute paths.
+**Database location.** `database.path` in `configs/default.yaml` (`data/app.db`) is anchored to the project root, so the same file is used whichever directory you run `alembic` from. Override it with an absolute `DATABASE__PATH` (containers should); a relative override is relative to the current directory (see Configuration).
 
 ## Dependencies
 
