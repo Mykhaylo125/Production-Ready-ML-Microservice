@@ -157,6 +157,28 @@ Settings live in the `etl` section of `configs/default.yaml`: `dataset_name`, `d
 
 Dependencies are added per stage with `uv add <pkg>` (runtime) or `uv add --dev <pkg>` (tooling), which updates `pyproject.toml` and `uv.lock` together.
 
+## Data attribution
+
+The training data is **Banking77** by PolyAI, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/legalcode).
+
+- Source: <https://huggingface.co/datasets/PolyAI/banking77>, revision `1846984189f2bc0ac51c6fc3a600fa9e1714e0c6` (pinned in `configs/default.yaml`).
+- Changes made by this project (ETL stage): text repaired and lowercased, label names normalized, empty rows, duplicates and conflicting labels removed, train rows overlapping the test split removed, and a validation split created from train.
+- The raw data is not committed here; the ETL downloads it at run time. The cleaned rows are stored in the local SQLite database, so anyone who shares that database (for example in a Docker image or volume) or model weights fine-tuned on it should keep this attribution with it. The project's own code is MIT-licensed (see below); the data keeps its own licence.
+
+Please cite the dataset paper:
+
+```bibtex
+@inproceedings{Casanueva2020,
+    author      = {I{\~{n}}igo Casanueva and Tadas Temcinas and Daniela Gerz and Matthew Henderson and Ivan Vulic},
+    title       = {Efficient Intent Detection with Dual Sentence Encoders},
+    year        = {2020},
+    month       = {mar},
+    note        = {Data available at https://github.com/PolyAI-LDN/task-specific-datasets},
+    url         = {https://arxiv.org/abs/2003.04807},
+    booktitle   = {Proceedings of the 2nd Workshop on NLP for ConvAI - ACL 2020}
+}
+```
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
