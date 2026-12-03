@@ -41,7 +41,7 @@ def test_defaults_to_dev_profile_and_repo_configs_regardless_of_cwd():
     assert settings.database.path == PROJECT_ROOT / "data" / "app.db"
 
 
-def test_relative_yaml_database_path_is_anchored_to_project_root_not_config_dir(config_dir: Path):
+def test_relative_yaml_db_path_is_anchored_to_project_root(config_dir: Path):
     # config_dir is a copy under tmp_path, yet the path must not follow it or the cwd
     assert get_settings().database.path == PROJECT_ROOT / "data" / "app.db"
 
@@ -116,6 +116,7 @@ def test_missing_file_names_it(config_dir: Path, name: str):
         ("app_env: prod\n", r"dev\.yaml: unknown top-level key.*app_env"),
         ("api: [unclosed\n", r"Malformed YAML in .*dev\.yaml"),
         ("- a\n- b\n", r"dev\.yaml: top level must be a mapping, got list"),
+        ("database:\n  path: [a, b]\n", r"database\.path"),  # not a string: never anchored
     ],
 )
 def test_invalid_profile_content_fails_clearly(config_dir: Path, dev_yaml: str, expected: str):
@@ -132,6 +133,13 @@ def test_malformed_yaml_error_names_the_real_file_not_a_placeholder(config_dir: 
     assert "<unicode string>" not in message
     # the parser's own location marks (line/column) now carry the path too
     assert message.count("dev.yaml") >= 2
+
+
+def test_missing_required_key_fails_at_startup(config_dir: Path):
+    # values live only in YAML, so dropping one must fail loudly instead of using a hidden default
+    (config_dir / "default.yaml").write_text("api:\n  host: 127.0.0.1\n  port: 8000\n")
+    with pytest.raises(ConfigError, match=r"mlflow.*Field required"):
+        get_settings()
 
 
 def test_unreadable_file_is_reported_as_read_error(config_dir: Path):

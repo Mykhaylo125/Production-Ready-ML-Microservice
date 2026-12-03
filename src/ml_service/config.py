@@ -98,15 +98,21 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        boot = _Bootstrap()
-        files = [boot.config_dir / "default.yaml", boot.config_dir / f"{boot.app_env}.yaml"]
         # app_env picks the file, so it is not a YAML key
         allowed_keys = set(settings_cls.model_fields) - {"app_env"}
-        yaml_data = _anchor_paths(reduce(_deep_merge, (_read_yaml(f, allowed_keys) for f in files)))
-        logger.info("Loading config profile=%s files=%s", boot.app_env, [str(f) for f in files])
+        yaml_data = _load_profile(_Bootstrap(), allowed_keys)
         yaml_source = InitSettingsSource(settings_cls, init_kwargs=yaml_data)
         # order = priority, highest first
         return init_settings, env_settings, dotenv_settings, yaml_source
+
+
+def _load_profile(boot: _Bootstrap, allowed_keys: set[str]) -> dict[str, Any]:
+    """default.yaml with the active profile's file merged on top, as one validated mapping."""
+    files = [boot.config_dir / "default.yaml", boot.config_dir / f"{boot.app_env}.yaml"]
+    # logged before reading, so a failing file still shows which profile and files were intended
+    logger.info("Loading config profile=%s files=%s", boot.app_env, [str(f) for f in files])
+    merged = reduce(_deep_merge, (_read_yaml(f, allowed_keys) for f in files))
+    return _anchor_paths(merged)
 
 
 def _read_yaml(path: Path, allowed_keys: set[str]) -> dict[str, Any]:
