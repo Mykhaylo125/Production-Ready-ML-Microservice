@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 from sqlalchemy import Engine, func, select
 
@@ -19,7 +21,7 @@ def _tiny_raw() -> RawDataset:
 @pytest.fixture
 def fake_extract(monkeypatch: pytest.MonkeyPatch) -> None:
     # no network: the pipeline sees a tiny in-memory dataset instead of the Hugging Face download
-    monkeypatch.setattr(pipeline, "extract", lambda _settings: _tiny_raw())
+    monkeypatch.setattr(pipeline, "extract_dataset", lambda _settings: _tiny_raw())
 
 
 @pytest.mark.usefixtures("fake_extract")
@@ -38,11 +40,30 @@ def test_run_etl_is_idempotent_end_to_end(engine: Engine):
         assert session.scalar(select(func.count()).select_from(Sample)) == first.row_count == 22
 
 
+@pytest.mark.usefixtures("fake_extract")
+def test_run_etl_logs_counts_balance_timing_and_outcome(
+    engine: Engine, caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level(logging.INFO)
+    pipeline.run_etl(get_settings())
+    pipeline.run_etl(get_settings())
+
+    text = caplog.text
+    assert "Extracted train=20 test=2 labels=2" in text
+    assert "drop empty" in text
+    assert "imbalance=1.00" in text
+    for stage in ("extract", "transform", "load"):
+        assert f"Stage {stage} took" in text
+    assert "action=loaded" in text
+    assert "action=skipped (already loaded)" in text
+
+
 def test_run_etl_fails_clearly_when_migrations_were_not_applied(raw_engine: Engine):
     with pytest.raises(EtlError, match="alembic upgrade head"):
         pipeline.run_etl(get_settings())
 
 
+@pytest.mark.usefixtures("restore_root_logger")
 def test_main_returns_nonzero_when_the_run_fails(
     raw_engine: Engine, capsys: pytest.CaptureFixture[str]
 ):
@@ -52,6 +73,6 @@ def test_main_returns_nonzero_when_the_run_fails(
     assert "ETL failed" in capsys.readouterr().err
 
 
-@pytest.mark.usefixtures("fake_extract")
+@pytest.mark.usefixtures("fake_extract", "restore_root_logger")
 def test_main_returns_zero_on_success(engine: Engine):
     assert etl_main.main() == 0

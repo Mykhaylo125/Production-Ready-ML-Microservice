@@ -1,4 +1,4 @@
-"""Orchestration: extract -> transform -> version -> load, with row counts and timings logged."""
+"""Orchestration: extract -> transform -> load, with row counts and timings logged."""
 
 import time
 from collections.abc import Generator
@@ -7,20 +7,19 @@ from logging import getLogger
 
 from sqlalchemy import Engine, inspect
 
-from ml_service.config import Settings
+from ml_service.config import EtlSettings, Settings
 from ml_service.db.models import DatasetVersion, Split
 from ml_service.db.session import create_db_engine
 from ml_service.etl.errors import EtlError
-from ml_service.etl.extract import extract
+from ml_service.etl.extract import extract_dataset
 from ml_service.etl.load import LoadResult, load_dataset
 from ml_service.etl.transform import (
     CleanDataset,
     StepStats,
     class_counts,
     imbalance_ratio,
-    transform,
+    transform_dataset,
 )
-from ml_service.etl.versioning import compute_version_hash
 
 logger = getLogger(__name__)
 
@@ -35,46 +34,44 @@ def _timed(stage: str) -> Generator[None]:
 
 
 def run_etl(settings: Settings) -> LoadResult:
-    run_start = time.perf_counter()
-    etl = settings.etl
+    started = time.perf_counter()
     engine = create_db_engine(settings.database.path)
     try:
-        _require_schema(engine)
-        logger.info("ETL start: dataset=%s revision=%s", etl.dataset_name, etl.dataset_revision)
-
-        with _timed("extract"):
-            raw = extract(etl)
-        logger.info(
-            "Extracted train=%d test=%d labels=%d",
-            len(raw.train),
-            len(raw.test),
-            len(raw.label_names),
-        )
-
-        with _timed("transform"):
-            result = transform(raw, val_fraction=etl.val_fraction, seed=etl.seed)
-        _log_transform(result.steps, result.dataset)
-
-        version_hash = compute_version_hash(result.dataset)
-        with _timed("load"):
-            loaded = load_dataset(
-                engine,
-                result.dataset,
-                version_hash,
-                source_name=etl.dataset_name,
-                source_revision=etl.dataset_revision,
-            )
+        result = _run_stages(engine, settings.etl)
     finally:
         engine.dispose()
-
     logger.info(
         "ETL done in %.2fs: version=%s rows=%d action=%s",
-        time.perf_counter() - run_start,
-        loaded.version_hash,
-        loaded.row_count,
-        "loaded" if loaded.inserted else "skipped (already loaded)",
+        time.perf_counter() - started,
+        result.version_hash,
+        result.row_count,
+        "loaded" if result.inserted else "skipped (already loaded)",
     )
-    return loaded
+    return result
+
+
+def _run_stages(engine: Engine, cfg: EtlSettings) -> LoadResult:
+    _require_schema(engine)
+    logger.info("ETL start: dataset=%s revision=%s", cfg.dataset_name, cfg.dataset_revision)
+
+    with _timed("extract"):
+        raw = extract_dataset(cfg)
+    logger.info(
+        "Extracted train=%d test=%d labels=%d", len(raw.train), len(raw.test), len(raw.label_names)
+    )
+
+    with _timed("transform"):
+        transformed = transform_dataset(raw, val_fraction=cfg.val_fraction, seed=cfg.seed)
+    _log_steps(transformed.steps)
+    _log_class_balance(transformed.dataset)
+
+    with _timed("load"):
+        return load_dataset(
+            engine,
+            transformed.dataset,
+            source_name=cfg.dataset_name,
+            source_revision=cfg.dataset_revision,
+        )
 
 
 def _require_schema(engine: Engine) -> None:
@@ -83,7 +80,7 @@ def _require_schema(engine: Engine) -> None:
         raise EtlError("Database schema is missing: run `alembic upgrade head` before the ETL")
 
 
-def _log_transform(steps: list[StepStats], dataset: CleanDataset) -> None:
+def _log_steps(steps: list[StepStats]) -> None:
     for step in steps:
         logger.info(
             "Step %-32s in=%-6d out=%-6d dropped=%d",
@@ -92,6 +89,9 @@ def _log_transform(steps: list[StepStats], dataset: CleanDataset) -> None:
             step.rows_out,
             step.dropped,
         )
+
+
+def _log_class_balance(dataset: CleanDataset) -> None:
     for split in Split:
         counts = class_counts(dataset.rows, split)
         logger.info(

@@ -5,6 +5,13 @@ import json
 
 from ml_service.etl.transform import CleanDataset
 
+SHORT_HASH_LENGTH = 12
+
+
+def short_hash(version_hash: str) -> str:
+    """The prefix used in log lines and messages; the full hash stays in the database."""
+    return version_hash[:SHORT_HASH_LENGTH]
+
 
 def compute_version_hash(dataset: CleanDataset) -> str:
     """Identical cleaned data -> identical hash, regardless of row order or machine.

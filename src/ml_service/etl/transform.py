@@ -60,9 +60,10 @@ def normalize_labels(names: list[str]) -> dict[int, str]:
     return normalized
 
 
-# ftfy repairs mojibake and HTML entities, strips control/zero-width characters and applies NFKC
-# (folds compatibility characters such as full-width letters); no stemming or stop-word removal,
-# because the transformer's own tokenizer needs the raw words ("not" and "my" carry intent)
+# ftfy repairs mojibake and HTML entities, removes control characters (not zero-width spaces) and
+# applies NFKC (folds compatibility characters such as full-width letters); no stemming or
+# stop-word removal, because the transformer's own tokenizer needs the raw words ("not" and "my"
+# carry intent)
 _FTFY_CONFIG = ftfy.TextFixerConfig(normalization="NFKC")
 
 
@@ -72,80 +73,94 @@ def clean_text(text: str) -> str:
     return " ".join(ftfy.fix_text(text, _FTFY_CONFIG).lower().split())
 
 
-def drop_duplicates_and_conflicts(rows: RawRows) -> tuple[RawRows, int]:
-    """Keep the first of exact duplicates; drop every row of a text that has conflicting labels.
+@dataclass(frozen=True)
+class DedupResult:
+    kept: RawRows  # original order
+    duplicates: int  # exact (text, label) repeats beyond the first
+    conflicts: int  # rows dropped because their text appears with different labels
 
-    Returns (kept rows in original order, exact duplicates dropped); the conflict drops are the
-    remaining difference, which the caller reports as its own step.
-    """
+
+def drop_duplicates_and_conflicts(rows: RawRows) -> DedupResult:
+    """Keep the first of exact duplicates; drop every row of a text that has conflicting labels."""
     labels_by_text: dict[str, set[int]] = defaultdict(set)
     for text, label in rows:
         labels_by_text[text].add(label)
     kept: RawRows = []
     seen: set[str] = set()
-    duplicates = 0
+    duplicates = conflicts = 0
     for text, label in rows:
         if len(labels_by_text[text]) > 1:
-            continue
-        if text in seen:
+            conflicts += 1
+        elif text in seen:
             duplicates += 1
         else:
             seen.add(text)
             kept.append((text, label))
-    return kept, duplicates
+    return DedupResult(kept, duplicates, conflicts)
 
 
 def stratified_split(rows: RawRows, val_fraction: float, seed: int) -> tuple[RawRows, RawRows]:
     """Hold out ~val_fraction of every class; deterministic for a given seed and sklearn version.
 
-    sklearn raises ValueError if a class has fewer than 2 rows; with banking77 the smallest class
-    has 28, so that would mean the data is broken and the run should stop.
+    sklearn needs at least 2 rows per class (banking77's smallest has 28), so a failure here means
+    the input is broken and the run should stop with sklearn's reason attached.
     """
-    train, val = train_test_split(
-        rows,
-        test_size=val_fraction,
-        stratify=[label for _, label in rows],
-        random_state=seed,
-    )
+    try:
+        train, val = train_test_split(
+            rows,
+            test_size=val_fraction,
+            stratify=[label for _, label in rows],
+            random_state=seed,
+        )
+    except ValueError as exc:
+        raise EtlError(f"Cannot split off a stratified validation set: {exc}") from exc
     # sklearn's stubs type the result as Any/ndarray; a list input gives lists back
     return cast(RawRows, train), cast(RawRows, val)
 
 
-def transform(raw: RawDataset, *, val_fraction: float, seed: int) -> TransformResult:
-    steps: list[StepStats] = []
-    names = normalize_labels(raw.label_names)
+def _clean_split(split: Split, raw_rows: RawRows) -> tuple[RawRows, list[StepStats]]:
+    """Clean one official split and report what each step dropped."""
+    cleaned = [(clean_text(text), label) for text, label in raw_rows]
+    non_empty = [(text, label) for text, label in cleaned if text]
+    dedup = drop_duplicates_and_conflicts(non_empty)
+    after_duplicates = len(non_empty) - dedup.duplicates
+    steps = [
+        StepStats(f"{split.value}: drop empty", len(cleaned), len(non_empty)),
+        StepStats(f"{split.value}: drop duplicates", len(non_empty), after_duplicates),
+        StepStats(
+            f"{split.value}: drop conflicting labels",
+            after_duplicates,
+            after_duplicates - dedup.conflicts,
+        ),
+    ]
+    return dedup.kept, steps
 
-    splits: dict[str, RawRows] = {}
-    for split, raw_rows in (("train", raw.train), ("test", raw.test)):
-        cleaned = [(clean_text(text), label) for text, label in raw_rows]
-        non_empty = [(text, label) for text, label in cleaned if text]
-        steps.append(StepStats(f"{split}: drop empty", len(cleaned), len(non_empty)))
-        kept, duplicates = drop_duplicates_and_conflicts(non_empty)
-        steps.append(
-            StepStats(f"{split}: drop duplicates", len(non_empty), len(non_empty) - duplicates)
-        )
-        steps.append(
-            StepStats(f"{split}: drop conflicting labels", len(non_empty) - duplicates, len(kept))
-        )
-        splits[split] = kept
+
+def transform_dataset(raw: RawDataset, *, val_fraction: float, seed: int) -> TransformResult:
+    names = normalize_labels(raw.label_names)
+    train_clean, train_steps = _clean_split(Split.TRAIN, raw.train)
+    test_clean, test_steps = _clean_split(Split.TEST, raw.test)
+    steps = [*train_steps, *test_steps]
 
     # the test split is the official benchmark, so overlap is resolved by shrinking train
-    test_texts = {text for text, _ in splits["test"]}
-    train_clean = [row for row in splits["train"] if row[0] not in test_texts]
-    steps.append(StepStats("train: drop rows also in test", len(splits["train"]), len(train_clean)))
+    test_texts = {text for text, _ in test_clean}
+    train_unique = [row for row in train_clean if row[0] not in test_texts]
+    steps.append(StepStats("train: drop rows also in test", len(train_clean), len(train_unique)))
 
-    train, val = stratified_split(train_clean, val_fraction, seed)
-    steps.append(StepStats("train: split off validation", len(train_clean), len(train)))
+    train, val = stratified_split(train_unique, val_fraction, seed)
+    steps.append(StepStats("train: split off validation", len(train_unique), len(train)))
 
     rows = [
         Row(text, label, split)
         for split, split_rows in (
             (Split.TRAIN, train),
             (Split.VAL, val),
-            (Split.TEST, splits["test"]),
+            (Split.TEST, test_clean),
         )
         for text, label in split_rows
     ]
+    if empty := set(Split) - {row.split for row in rows}:
+        raise EtlError(f"No rows left in split(s) {sorted(s.value for s in empty)} after cleaning")
     return TransformResult(CleanDataset(names, rows), steps)
 
 

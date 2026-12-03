@@ -15,9 +15,9 @@ from ml_service.etl.transform import (
     normalize_label,
     normalize_labels,
     stratified_split,
-    transform,
+    transform_dataset,
 )
-from ml_service.etl.versioning import compute_version_hash
+from ml_service.etl.versioning import compute_version_hash, short_hash
 
 
 def test_label_normalization_fixes_the_two_inconsistent_banking77_names():
@@ -40,10 +40,10 @@ def test_clean_text_fixes_encoding_unicode_and_whitespace():
 
 
 def test_duplicates_are_collapsed_and_conflicting_labels_are_dropped_entirely():
-    rows = [("a", 1), ("a", 1), ("b", 1), ("b", 2), ("c", 3)]
-    kept, duplicates = drop_duplicates_and_conflicts(rows)
-    assert kept == [("a", 1), ("c", 3)]
-    assert duplicates == 1  # "b" is a conflict, not a duplicate
+    result = drop_duplicates_and_conflicts([("a", 1), ("a", 1), ("b", 1), ("b", 2), ("c", 3)])
+    assert result.kept == [("a", 1), ("c", 3)]
+    assert result.duplicates == 1
+    assert result.conflicts == 2  # both "b" rows, whichever label is "right"
 
 
 def _raw(train, test, names=("one", "two")):
@@ -60,17 +60,39 @@ def test_transform_removes_train_rows_that_also_appear_in_test_and_counts_every_
     # 20 clean rows + 1 duplicate, 1 empty, 1 leaking row that also sits in test
     train = [*_balanced_train(), ("train a 0 ", 0), ("", 1), ("Leaks", 0)]
     raw = _raw(train=train, test=[("LEAKS", 0), ("fresh", 1)])
-    result = transform(raw, val_fraction=0.5, seed=1)
-    stats = {s.step: (s.rows_in, s.rows_out) for s in result.steps}
+    result = transform_dataset(raw, val_fraction=0.5, seed=1)
+    stats = {step.step: (step.rows_in, step.rows_out) for step in result.steps}
 
     assert stats["train: drop empty"] == (23, 22)
     assert stats["train: drop duplicates"] == (22, 21)
     assert stats["train: drop rows also in test"] == (21, 20)
-    texts_by_split = {s: {r.text for r in result.dataset.rows if r.split == s} for s in Split}
+    texts_by_split = {
+        split: {row.text for row in result.dataset.rows if row.split == split} for split in Split
+    }
     assert texts_by_split[Split.TEST] == {"leaks", "fresh"}
     assert (
         not (texts_by_split[Split.TRAIN] | texts_by_split[Split.VAL]) & texts_by_split[Split.TEST]
     )
+
+
+def test_transform_counts_conflicting_labels_and_test_duplicates_per_split():
+    raw = _raw(
+        train=[*_balanced_train(), ("clash", 0), ("clash", 1)],
+        test=[("t one", 0), ("t one", 0), ("t two", 1)],
+    )
+    stats = {
+        s.step: (s.rows_in, s.rows_out)
+        for s in transform_dataset(raw, val_fraction=0.5, seed=1).steps
+    }
+
+    assert stats["train: drop conflicting labels"] == (22, 20)
+    assert stats["test: drop duplicates"] == (3, 2)
+
+
+def test_transform_fails_clearly_when_a_split_is_empty_after_cleaning():
+    raw = _raw(train=_balanced_train(), test=[("", 0), ("   ", 1)])
+    with pytest.raises(EtlError, match=r"No rows left in split\(s\) \['test'\]"):
+        transform_dataset(raw, val_fraction=0.5, seed=1)
 
 
 def test_dataset_texts_are_unique_across_splits_as_the_database_requires():
@@ -78,7 +100,7 @@ def test_dataset_texts_are_unique_across_splits_as_the_database_requires():
         train=[(f"t{i % 7}", i % 2) for i in range(40)] + _balanced_train("u", 20),
         test=[("t1", 0), ("t2", 1), ("x", 0)],
     )
-    rows = transform(raw, val_fraction=0.25, seed=3).dataset.rows
+    rows = transform_dataset(raw, val_fraction=0.25, seed=3).dataset.rows
     assert len({r.text for r in rows}) == len(rows)
 
 
@@ -95,9 +117,9 @@ def test_stratified_split_is_deterministic_and_keeps_every_class_on_both_sides()
     assert {label for _, label in train} == {0, 1, 2}
 
 
-def test_stratified_split_refuses_a_class_with_a_single_row():
+def test_stratified_split_refuses_a_class_with_a_single_row_and_says_why():
     # sklearn cannot place one row on both sides; for real data this means the input is broken
-    with pytest.raises(ValueError, match="too few"):
+    with pytest.raises(EtlError, match=r"stratified validation set.*too few"):
         stratified_split([("only", 5), ("x", 0), ("y", 0), ("z", 0)], 0.5, seed=1)
 
 
@@ -135,3 +157,9 @@ def test_version_hash_is_a_stable_sha256_hex_digest():
     digest = compute_version_hash(_dataset([Row("héllo", 0, Split.TRAIN)]))
     assert len(digest) == 64
     assert digest == compute_version_hash(_dataset([Row("héllo", 0, Split.TRAIN)]))
+
+
+def test_short_hash_is_a_prefix_of_the_full_hash():
+    digest = compute_version_hash(_dataset([Row("x", 0, Split.TRAIN)]))
+    assert digest.startswith(short_hash(digest))
+    assert len(short_hash(digest)) == 12

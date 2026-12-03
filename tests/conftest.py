@@ -1,3 +1,4 @@
+import logging
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -45,3 +46,13 @@ def raw_engine(alembic_cfg: Config) -> Iterator[Engine]:
 def engine(alembic_cfg: Config, raw_engine: Engine) -> Engine:
     command.upgrade(alembic_cfg, "head")
     return raw_engine
+
+
+@pytest.fixture
+def restore_root_logger() -> Iterator[None]:
+    # configure_logging(force=True) swaps the root handlers; undo it so later tests are unaffected
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    yield
+    root.handlers[:] = handlers
+    root.setLevel(level)
