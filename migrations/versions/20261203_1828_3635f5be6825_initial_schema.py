@@ -49,7 +49,7 @@ def upgrade() -> None:
         sa.Column("request_id", sa.String(), nullable=False),
         sa.Column("input_text", sa.Text(), nullable=False),
         sa.Column("intent_id", sa.Integer(), nullable=True),
-        sa.Column("confidence", sa.Float(), nullable=False),
+        sa.Column("confidence", sa.Double(), nullable=False),
         sa.Column("model_version", sa.String(), nullable=False),
         sa.Column(
             "created_at",
@@ -71,7 +71,7 @@ def upgrade() -> None:
         sa.Column("dataset_version_id", sa.Integer(), nullable=False),
         sa.Column("text", sa.Text(), nullable=False),
         sa.Column("intent_id", sa.Integer(), nullable=False),
-        sa.Column("split", sa.String(length=5), nullable=False),
+        sa.Column("split", sa.String(), nullable=False),
         sa.CheckConstraint(
             "split IN ('train', 'val', 'test')", name=op.f("ck_samples_split_valid")
         ),

@@ -7,7 +7,7 @@ from sqlalchemy import Connection
 
 from ml_service.config import get_settings
 from ml_service.db.models import Base
-from ml_service.db.session import create_db_engine
+from ml_service.db.session import create_db_engine, sqlite_url
 
 config = context.config
 if config.config_file_name is not None:
@@ -26,7 +26,7 @@ COMMON_OPTS = {"target_metadata": target_metadata, "render_as_batch": True, "com
 def run_migrations_offline() -> None:
     """Emit SQL to stdout without connecting (alembic upgrade head --sql)."""
     context.configure(
-        url=f"sqlite:///{get_settings().database.path}",
+        url=sqlite_url(get_settings().database.path),
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         **COMMON_OPTS,
@@ -39,11 +39,18 @@ def _assert_no_foreign_key_violations(connection: Connection) -> None:
     # with enforcement off during the migration, this is the only integrity check left
     violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
     if violations:
-        raise RuntimeError(f"Migration left {len(violations)} foreign key violations: {violations}")
+        # rows are (child table, child rowid, parent table, fk id); show a few, not thousands
+        sample = [
+            f"{table} rowid {rowid} -> missing {parent}"
+            for table, rowid, parent, _ in violations[:5]
+        ]
+        raise RuntimeError(
+            f"Migration left {len(violations)} foreign key violations, e.g. {sample}"
+        )
 
 
 def run_migrations_online() -> None:
-    engine = create_db_engine(get_settings())
+    engine = create_db_engine(get_settings().database.path)
     try:
         with engine.connect() as connection:
             # SQLite ignores this pragma inside a transaction, so it must come first. The

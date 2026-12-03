@@ -3,13 +3,12 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from logging import getLogger
+from pathlib import Path
 from sqlite3 import Connection as SQLiteConnection
 from typing import Any
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session
-
-from ml_service.config import Settings
 
 logger = getLogger(__name__)
 
@@ -29,22 +28,22 @@ def _set_sqlite_pragmas(dbapi_connection: SQLiteConnection, _record: Any) -> Non
     cursor.close()
 
 
-def create_db_engine(settings: Settings) -> Engine:
-    path = settings.database.path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    logger.info("Opening SQLite database at %s", path)
-    engine = create_engine(f"sqlite:///{path}")
+def sqlite_url(db_path: Path) -> str:
+    return f"sqlite:///{db_path}"
+
+
+def create_db_engine(db_path: Path) -> Engine:
+    """Engine for the SQLite file, creating its directory; every connection gets the pragmas."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    logger.info("Opening SQLite database at %s", db_path)
+    engine = create_engine(sqlite_url(db_path))
     event.listen(engine, "connect", _set_sqlite_pragmas)
     return engine
 
 
 @contextmanager
 def session_scope(engine: Engine) -> Iterator[Session]:
-    """Unit of work: commit on success, roll back on any error."""
+    """Unit of work: commit on success; on any error the Session context rolls back on exit."""
     with Session(engine) as session:
-        try:
-            yield session
-            session.commit()
-        except Exception:
-            session.rollback()
-            raise
+        yield session
+        session.commit()

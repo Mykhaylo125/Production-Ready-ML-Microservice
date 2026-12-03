@@ -9,6 +9,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from ml_service.config import get_settings
 from ml_service.db.models import DatasetVersion, Intent, Prediction, Sample, Split
@@ -31,16 +32,23 @@ def alembic_cfg(config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 @pytest.fixture
 def engine(alembic_cfg: Config) -> Iterator[Engine]:
     command.upgrade(alembic_cfg, "head")
-    eng = create_db_engine(get_settings())
+    eng = create_db_engine(get_settings().database.path)
     yield eng
     eng.dispose()
     get_settings.cache_clear()
 
 
-def _add_version(session, version_hash: str = "a" * 64) -> DatasetVersion:
-    version = DatasetVersion(
-        version_hash=version_hash, source_name="banking77", source_revision="rev1", row_count=1
+def _version(version_hash: str = "a" * 64, row_count: int = 1) -> DatasetVersion:
+    return DatasetVersion(
+        version_hash=version_hash,
+        source_name="banking77",
+        source_revision="rev1",
+        row_count=row_count,
     )
+
+
+def _add_version_with_intent(session: Session) -> DatasetVersion:
+    version = _version()
     session.add_all([version, Intent(id=0, name="card_arrival")])
     session.flush()
     return version
@@ -73,23 +81,21 @@ def test_foreign_key_is_enforced(engine: Engine):
 
 def test_duplicate_version_hash_is_rejected(engine: Engine):
     with session_scope(engine) as session:
-        _add_version(session)
+        session.add(_version())
     with pytest.raises(IntegrityError), session_scope(engine) as session:
-        session.add(
-            DatasetVersion(version_hash="a" * 64, source_name="s", source_revision="r", row_count=0)
-        )
+        session.add(_version())
 
 
 def test_invalid_split_is_rejected(engine: Engine):
     with session_scope(engine) as session:
-        version_id = _add_version(session).id
+        version_id = _add_version_with_intent(session).id
     with pytest.raises(IntegrityError), session_scope(engine) as session:
         session.add(Sample(dataset_version_id=version_id, text="x", intent_id=0, split="dev"))
 
 
 def test_duplicate_text_within_a_version_is_rejected(engine: Engine):
     with session_scope(engine) as session:
-        version_id = _add_version(session).id
+        version_id = _add_version_with_intent(session).id
     samples = [
         Sample(dataset_version_id=version_id, text="same", intent_id=0, split=Split.TRAIN)
         for _ in range(2)
@@ -101,10 +107,7 @@ def test_duplicate_text_within_a_version_is_rejected(engine: Engine):
 def test_latest_dataset_version(engine: Engine):
     with session_scope(engine) as session:
         assert latest_dataset_version(session) is None
-        _add_version(session, "a" * 64)
-        session.add(
-            DatasetVersion(version_hash="b" * 64, source_name="s", source_revision="r", row_count=2)
-        )
+        session.add_all([_version("a" * 64), _version("b" * 64)])
         session.flush()
         latest = latest_dataset_version(session)
         assert latest is not None
@@ -132,7 +135,7 @@ def _config_with_extra_migration(alembic_cfg: Config, tmp_path: Path, upgrade_bo
 
 def _populate(engine: Engine) -> None:
     with session_scope(engine) as session:
-        version = _add_version(session)
+        version = _add_version_with_intent(session)
         session.add_all(
             Sample(dataset_version_id=version.id, text=f"t{i}", intent_id=0, split=Split.TRAIN)
             for i in range(3)

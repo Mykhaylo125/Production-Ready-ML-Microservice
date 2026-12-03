@@ -8,11 +8,8 @@ from enum import StrEnum
 
 from sqlalchemy import (
     CheckConstraint,
-    DateTime,
-    Float,
     ForeignKey,
     Index,
-    Integer,
     MetaData,
     String,
     Text,
@@ -41,6 +38,11 @@ class Split(StrEnum):
     TEST = "test"
 
 
+def _created_at() -> Mapped[datetime]:
+    # UTC: SQLite has no timezone-aware type, so the value is stored without a zone
+    return mapped_column(server_default=func.now())
+
+
 class DatasetVersion(Base):
     """One row per distinct cleaned dataset; version_hash is what MLflow runs reference."""
 
@@ -48,11 +50,10 @@ class DatasetVersion(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     version_hash: Mapped[str] = mapped_column(String(64), unique=True)  # SHA-256 hex
-    source_name: Mapped[str] = mapped_column(String)
-    source_revision: Mapped[str] = mapped_column(String)
-    row_count: Mapped[int] = mapped_column(Integer)
-    # UTC: SQLite has no timezone-aware type
-    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    source_name: Mapped[str]
+    source_revision: Mapped[str]
+    row_count: Mapped[int]
+    created_at: Mapped[datetime] = _created_at()
 
 
 class Intent(Base):
@@ -60,7 +61,10 @@ class Intent(Base):
 
     # the dataset's own label id (0-76), so a model output index maps straight to a row
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
-    name: Mapped[str] = mapped_column(String, unique=True)
+    name: Mapped[str] = mapped_column(unique=True)
+
+
+_SPLIT_VALUES = ", ".join(f"'{split.value}'" for split in Split)
 
 
 class Sample(Base):
@@ -68,9 +72,7 @@ class Sample(Base):
     __table_args__ = (
         # dedup is enforced by the database, not only by the transform step
         UniqueConstraint("dataset_version_id", "text"),
-        CheckConstraint(
-            f"split IN ({', '.join(repr(s.value) for s in Split)})", name="split_valid"
-        ),
+        CheckConstraint(f"split IN ({_SPLIT_VALUES})", name="split_valid"),
         # fine-tuning reads "all rows of version X, split Y"
         Index("ix_samples_dataset_version_id_split", "dataset_version_id", "split"),
     )
@@ -81,17 +83,17 @@ class Sample(Base):
     )
     text: Mapped[str] = mapped_column(Text)
     intent_id: Mapped[int] = mapped_column(ForeignKey("intents.id"))
-    split: Mapped[str] = mapped_column(String(5))
+    split: Mapped[str]  # restricted to Split by the CHECK constraint
 
 
 class Prediction(Base):
     __tablename__ = "predictions"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    request_id: Mapped[str] = mapped_column(String, index=True)
+    request_id: Mapped[str] = mapped_column(index=True)
     input_text: Mapped[str] = mapped_column(Text)
     # NULL = confidence below the threshold, i.e. the API answered "unknown"
     intent_id: Mapped[int | None] = mapped_column(ForeignKey("intents.id"))
-    confidence: Mapped[float] = mapped_column(Float)
-    model_version: Mapped[str] = mapped_column(String)
-    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    confidence: Mapped[float]
+    model_version: Mapped[str]
+    created_at: Mapped[datetime] = _created_at()
