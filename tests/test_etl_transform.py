@@ -3,6 +3,7 @@ from collections import Counter
 import pytest
 
 from ml_service.db.models import Split
+from ml_service.etl import versioning
 from ml_service.etl.errors import EtlError
 from ml_service.etl.extract import RawDataset
 from ml_service.etl.transform import (
@@ -37,6 +38,13 @@ def test_clean_text_fixes_encoding_unicode_and_whitespace():
     assert clean_text(f"  {full_width_hello}\tWORLD \n again ") == "hello world again"
     assert clean_text("Caf\u00c3\u00a9 &amp; \u201cquoted\u201d\x07") == 'caf\u00e9 & "quoted"'
     assert clean_text("Why was I charged twice?") == "why was i charged twice?"
+
+
+def test_clean_text_removes_zero_width_characters_that_would_split_identical_texts():
+    # ftfy keeps these and str.split() ignores them: without this step "refund" and "refund" with a
+    # hidden joiner would be two different rows that look the same
+    zero_width = "\u200b\u200c\u200d\u2060\ufeff"
+    assert clean_text(f"re{zero_width}fund{zero_width} my card") == "refund my card"
 
 
 def test_duplicates_are_collapsed_and_conflicting_labels_are_dropped_entirely():
@@ -151,12 +159,21 @@ def test_version_hash_changes_with_text_label_split_or_label_name():
     assert len(hashes) == len(variants)
 
 
-def test_version_hash_is_a_stable_sha256_hex_digest():
-    # pinned value: fails if the canonical serialization changes, which would silently re-version
-    # every existing dataset
-    digest = compute_version_hash(_dataset([Row("héllo", 0, Split.TRAIN)]))
-    assert len(digest) == 64
-    assert digest == compute_version_hash(_dataset([Row("héllo", 0, Split.TRAIN)]))
+def test_version_hash_matches_a_pinned_digest():
+    # golden value: fails if the canonical serialization changes, which would silently re-version
+    # every stored dataset. If the change is intended, bump HASH_FORMAT_VERSION and update this
+    rows = [Row("h\u00e9llo", 0, Split.TRAIN), Row("bye", 1, Split.TEST)]
+    assert (
+        compute_version_hash(_dataset(rows))
+        == "56cc0c7b9aec4bee7f018a04c647a9b8d956336f5b4a4baa8e98154038102de1"
+    )
+
+
+def test_version_hash_changes_with_the_format_marker(monkeypatch: pytest.MonkeyPatch):
+    dataset = _dataset([Row("x", 0, Split.TRAIN)])
+    current = compute_version_hash(dataset)
+    monkeypatch.setattr(versioning, "HASH_FORMAT_VERSION", versioning.HASH_FORMAT_VERSION + 1)
+    assert compute_version_hash(dataset) != current
 
 
 def test_short_hash_is_a_prefix_of_the_full_hash():

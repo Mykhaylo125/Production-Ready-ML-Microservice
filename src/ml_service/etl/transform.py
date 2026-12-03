@@ -60,17 +60,21 @@ def normalize_labels(names: list[str]) -> dict[int, str]:
     return normalized
 
 
-# ftfy repairs mojibake and HTML entities, removes control characters (not zero-width spaces) and
-# applies NFKC (folds compatibility characters such as full-width letters); no stemming or
-# stop-word removal, because the transformer's own tokenizer needs the raw words ("not" and "my"
-# carry intent)
+# ftfy repairs mojibake and HTML entities, removes control characters and applies NFKC (folds
+# compatibility characters such as full-width letters); no stemming or stop-word removal, because
+# the transformer's own tokenizer needs the raw words ("not" and "my" carry intent)
 _FTFY_CONFIG = ftfy.TextFixerConfig(normalization="NFKC")
+# ftfy leaves zero-width characters alone, and str.split() does not treat them as whitespace, so
+# "refund\u200b" and "refund" would survive as two different, visually identical texts. The joiners
+# matter in some scripts and emoji, but this is an English-only dataset
+_ZERO_WIDTH = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
 
 
 def clean_text(text: str) -> str:
-    """Fix encoding and Unicode with ftfy, lowercase, collapse whitespace. Punctuation stays:
-    '?' and '!' carry intent signal."""
-    return " ".join(ftfy.fix_text(text, _FTFY_CONFIG).lower().split())
+    """Fix encoding and Unicode with ftfy, drop zero-width characters, lowercase, collapse
+    whitespace. Punctuation stays: '?' and '!' carry intent signal."""
+    fixed = _ZERO_WIDTH.sub("", ftfy.fix_text(text, _FTFY_CONFIG))
+    return " ".join(fixed.lower().split())
 
 
 @dataclass(frozen=True)
