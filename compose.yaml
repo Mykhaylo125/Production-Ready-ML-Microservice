@@ -66,10 +66,10 @@ services:
     #the exported model must already be in model-store (run the train service first); a missing
     #version makes the API exit at startup with a clear message instead of serving the wrong model
     environment:
-      APP_ENV: prod
-      #the pinned version comes from configs/default.yaml; override for a differently trained store
-      #(a Compose-trained sample model is version 1, the native champion is 2)
-      SERVING__MODEL_VERSION: ${MODEL_VERSION:-2}
+      - APP_ENV=prod
+      #no value = taken from the host environment only if set, so the pin stays in configs/default.yaml;
+      #override for a differently trained store: SERVING__MODEL_VERSION=1 docker compose up api
+      - SERVING__MODEL_VERSION
     ports:
       - "8000:8000" #http://localhost:8000/docs
     volumes:
