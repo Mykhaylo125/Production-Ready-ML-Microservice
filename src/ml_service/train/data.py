@@ -4,13 +4,14 @@ import random
 from dataclasses import dataclass
 from logging import getLogger
 
+import numpy as np
 import torch
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
 
-from ml_service.config import TrainingSettings
+from ml_service.config import Settings, TrainingSettings
 from ml_service.db.models import DatasetVersion, Split
 from ml_service.db.repository import (
     current_dataset_version,
@@ -18,7 +19,7 @@ from ml_service.db.repository import (
     load_intent_names,
     load_samples,
 )
-from ml_service.db.session import session_scope
+from ml_service.db.session import create_db_engine, session_scope
 from ml_service.train.errors import TrainingError
 
 logger = getLogger(__name__)
@@ -49,10 +50,12 @@ class TokenizedDataset(Dataset):
         # no max_length: truncation falls back to the model's own limit (512 for DistilBERT),
         # so nothing is cut earlier than the architecture forces
         encoded = tokenizer([text for text, _ in rows], truncation=True)
+        self.labels = np.array([label for _, label in rows])
+        self.max_token_len = max((len(ids) for ids in encoded["input_ids"]), default=0)
         self._items = [
-            {"input_ids": ids, "attention_mask": mask, "labels": label}
-            for ids, mask, (_, label) in zip(
-                encoded["input_ids"], encoded["attention_mask"], rows, strict=True
+            {"input_ids": ids, "attention_mask": mask, "labels": int(label)}
+            for ids, mask, label in zip(
+                encoded["input_ids"], encoded["attention_mask"], self.labels, strict=True
             )
         ]
 
@@ -61,10 +64,6 @@ class TokenizedDataset(Dataset):
 
     def __getitem__(self, index: int) -> dict[str, list[int] | int]:
         return self._items[index]
-
-    @property
-    def max_token_len(self) -> int:
-        return max((len(item["input_ids"]) for item in self._items), default=0)  # pyright: ignore[reportArgumentType]
 
 
 def resolve_dataset_version(session: Session, cfg: TrainingSettings) -> DatasetVersion:
@@ -109,6 +108,15 @@ def load_split_data(engine: Engine, cfg: TrainingSettings, splits: tuple[Split, 
         raise TrainingError("Intent ids are not contiguous 0..N-1, cannot map model outputs")
     logger.info("Loaded dataset version=%s rows=%s", info.version_hash[:12], info.rows)
     return SplitData(info=info, intent_names=[names[i] for i in range(len(names))], splits=loaded)
+
+
+def read_split_data(settings: Settings, splits: tuple[Split, ...]) -> SplitData:
+    """load_split_data on a short-lived engine, for callers that do not hold one."""
+    engine = create_db_engine(settings.database.path)
+    try:
+        return load_split_data(engine, settings.training, splits)
+    finally:
+        engine.dispose()
 
 
 def class_weights(rows: Rows, num_classes: int) -> torch.Tensor:

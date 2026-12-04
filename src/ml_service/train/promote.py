@@ -6,21 +6,27 @@ from dataclasses import dataclass
 from logging import getLogger
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import mlflow
 import mlflow.transformers as mlflow_transformers
-import numpy as np
 from mlflow import MlflowClient
-from transformers import DataCollatorWithPadding, Trainer, TrainingArguments
+from mlflow.entities import Run
+from transformers import (
+    DataCollatorWithPadding,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    Trainer,
+    TrainingArguments,
+)
 
 from ml_service.config import Settings
 from ml_service.db.models import Split
-from ml_service.db.session import create_db_engine
-from ml_service.train.data import SplitData, TokenizedDataset, load_split_data
+from ml_service.train.data import DatasetInfo, SplitData, TokenizedDataset, read_split_data
 from ml_service.train.errors import TrainingError
-from ml_service.train.metrics import classification_metrics
+from ml_service.train.metrics import SELECTION_METRIC, classification_metrics
 from ml_service.train.tracking import BEST_METRIC, MODEL_URI_TAG, configure_mlflow
-from ml_service.train.trainer import EVAL_BATCH_SIZE
+from ml_service.train.trainer import EVAL_BATCH_SIZE, predict_classes
 
 logger = getLogger(__name__)
 
@@ -40,80 +46,53 @@ class Promotion:
 
 def promote(settings: Settings) -> Promotion:
     """Select by validation macro-F1 among comparable runs, then touch the test split once."""
-    cfg = settings.training
     configure_mlflow(settings.mlflow)
-    engine = create_db_engine(settings.database.path)
-    try:
-        test = load_split_data(engine, cfg, (Split.TEST,))
-    finally:
-        engine.dispose()
-
+    test_data = read_split_data(settings, (Split.TEST,))
     client = MlflowClient()
-    best = _best_run(client, settings, test.info.version_hash)
-    run_id = best.info.run_id
-    val_f1 = best.data.metrics[BEST_METRIC]
-    logger.info("Best run %s (%s): %s=%.4f", run_id, best.info.run_name, BEST_METRIC, val_f1)
 
-    model_uri = best.data.tags[MODEL_URI_TAG]
-    # typed as a Pipeline by the stubs, but return_type="components" gives a dict
-    components: dict = mlflow_transformers.load_model(model_uri, return_type="components")  # pyright: ignore[reportAssignmentType]
-    model, tokenizer = components["model"], components["tokenizer"]
-    test_metrics = _evaluate_on_test(model, tokenizer, test)
+    best = _best_run(client, settings, test_data.info.version_hash)
+    val_f1 = _val_macro_f1(best)
+    logger.info(
+        "Best run %s (%s): %s=%.4f", best.info.run_id, best.info.run_name, BEST_METRIC, val_f1
+    )
+    model_uri = _model_uri(best)
+    model, tokenizer = _load_model(model_uri)
+    test_metrics = _evaluate_on_test(model, tokenizer, test_data)
     logger.info("Test split (evaluated once): %s", test_metrics)
 
+    version = _register(client, settings, best, model_uri, test_data.info, test_metrics)
     name = settings.mlflow.registered_model_name
-    registered = mlflow.register_model(
-        model_uri,
-        name,
-        tags={
-            "data.version_hash": test.info.version_hash,
-            "data.source_revision": test.info.source_revision,
-            "base_model.revision": settings.model.revision,
-            "run_id": run_id,
-            "val_macro_f1": f"{val_f1:.4f}",
-            "test_macro_f1": f"{test_metrics['macro_f1']:.4f}",
-        },
-    )
-    version = str(registered.version)  # an int in the returned object
-    client.set_registered_model_alias(name, CHAMPION_ALIAS, version)
-    for metric, value in test_metrics.items():
-        client.log_metric(run_id, f"test_{metric}", value)
-
-    export_path = cfg.export_dir / name / version
-    _export(
-        export_path,
-        model,
-        tokenizer,
-        manifest={
-            "registered_model": name,
-            "version": version,
-            "alias": CHAMPION_ALIAS,
-            "run_id": run_id,
-            "run_name": best.info.run_name,
-            "data_version": test.info.version_hash,
-            "base_model": settings.model.name,
-            "base_model_revision": settings.model.revision,
-            "val_macro_f1": val_f1,
-            "test_metrics": test_metrics,
-            "intent_names": test.intent_names,
-        },
-    )
+    export_path = settings.training.export_dir / name / version
+    manifest = {
+        "registered_model": name,
+        "version": version,
+        "alias": CHAMPION_ALIAS,
+        "run_id": best.info.run_id,
+        "run_name": best.info.run_name,
+        "data_version": test_data.info.version_hash,
+        "base_model": settings.model.name,
+        "base_model_revision": settings.model.revision,
+        "val_macro_f1": val_f1,
+        "test_metrics": test_metrics,
+        "intent_names": test_data.intent_names,
+    }
+    _export(export_path, model, tokenizer, manifest)
     logger.info(
-        "Registered %s v%s (alias %s), exported to %s",
-        name,
-        version,
-        CHAMPION_ALIAS,
-        export_path,
+        "Registered %s v%s (alias %s), exported to %s", name, version, CHAMPION_ALIAS, export_path
     )
-    return Promotion(name, version, run_id, export_path, val_f1, test_metrics["macro_f1"])
+    return Promotion(
+        name, version, best.info.run_id, export_path, val_f1, test_metrics[SELECTION_METRIC]
+    )
 
 
-def _best_run(client: MlflowClient, settings: Settings, data_version: str):
+def _best_run(client: MlflowClient, settings: Settings, data_version: str) -> Run:
     """Highest validation macro-F1 among finished runs that used the same data and sample cap."""
     experiment = client.get_experiment_by_name(settings.mlflow.experiment_name)
     if experiment is None:
         raise TrainingError(f"MLflow experiment {settings.mlflow.experiment_name!r} does not exist")
     cap = settings.training.max_samples_per_split
+    # data_version is a hex digest from our own database and cap an int or None: nothing here
+    # comes from a user, so the f-string filter cannot be injected into
     runs = client.search_runs(
         [experiment.experiment_id],
         filter_string=(
@@ -132,22 +111,79 @@ def _best_run(client: MlflowClient, settings: Settings, data_version: str):
     return runs[0]
 
 
-def _evaluate_on_test(model, tokenizer, test: SplitData) -> dict[str, float]:
-    dataset = TokenizedDataset(test.splits[Split.TEST], tokenizer)
-    with TemporaryDirectory(prefix="evaluation-") as tmp:
+def _val_macro_f1(run: Run) -> float:
+    value = run.data.metrics.get(BEST_METRIC)
+    if value is None:
+        raise TrainingError(f"Run {run.info.run_id} has no {BEST_METRIC} metric")
+    return value
+
+
+def _model_uri(run: Run) -> str:
+    uri = run.data.tags.get(MODEL_URI_TAG)
+    if uri is None:
+        raise TrainingError(f"Run {run.info.run_id} has no {MODEL_URI_TAG} tag: no logged model")
+    return uri
+
+
+def _load_model(model_uri: str) -> tuple[PreTrainedModel, PreTrainedTokenizerBase]:
+    # typed as a Pipeline by the stubs, but return_type="components" gives a dict
+    components: dict[str, Any] = mlflow_transformers.load_model(  # pyright: ignore[reportAssignmentType]
+        model_uri, return_type="components"
+    )
+    return components["model"], components["tokenizer"]
+
+
+def _evaluate_on_test(
+    model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase, test_data: SplitData
+) -> dict[str, float]:
+    dataset = TokenizedDataset(test_data.splits[Split.TEST], tokenizer)
+    with TemporaryDirectory(prefix="evaluation-") as output_dir:
         args = TrainingArguments(
-            output_dir=tmp,
+            output_dir=output_dir,
             per_device_eval_batch_size=EVAL_BATCH_SIZE,
             report_to="none",
             disable_tqdm=True,
         )
         trainer = Trainer(model=model, args=args, data_collator=DataCollatorWithPadding(tokenizer))
-        predictions = trainer.predict(dataset).predictions
-    labels = np.array([item["labels"] for item in dataset])
-    return classification_metrics(np.argmax(predictions, axis=-1), labels)
+        predicted = predict_classes(trainer, dataset)
+    return classification_metrics(predicted, dataset.labels)
 
 
-def _export(target: Path, model, tokenizer, manifest: dict) -> None:
+def _register(
+    client: MlflowClient,
+    settings: Settings,
+    run: Run,
+    model_uri: str,
+    dataset: DatasetInfo,
+    test_metrics: dict[str, float],
+) -> str:
+    """New model version tagged with its lineage, the champion alias, test metrics on the run."""
+    name = settings.mlflow.registered_model_name
+    registered = mlflow.register_model(
+        model_uri,
+        name,
+        tags={
+            "data.version_hash": dataset.version_hash,
+            "data.source_revision": dataset.source_revision,
+            "base_model.revision": settings.model.revision,
+            "run_id": run.info.run_id,
+            "val_macro_f1": f"{_val_macro_f1(run):.4f}",
+            "test_macro_f1": f"{test_metrics[SELECTION_METRIC]:.4f}",
+        },
+    )
+    version = str(registered.version)  # an int in the returned object
+    client.set_registered_model_alias(name, CHAMPION_ALIAS, version)
+    for metric, value in test_metrics.items():
+        client.log_metric(run.info.run_id, f"test_{metric}", value)
+    return version
+
+
+def _export(
+    target: Path,
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    manifest: dict[str, Any],
+) -> None:
     """Write a self-contained model directory; serving loads it without MLflow.
 
     Built next to the target and renamed into place, so a reader never sees a half-written model.

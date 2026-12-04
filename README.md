@@ -224,7 +224,7 @@ Run in Docker on CPU through Compose (`TRAIN_MAX_SAMPLES= TRAIN_EPOCHS=4`): all 
 Each experiment is one run (`mlflow.set_tracking_uri(settings.mlflow.tracking_uri)`, passed explicitly, never through `MLFLOW_TRACKING_URI`; under Compose the URI is `http://mlflow:5000`, the service name).
 
 - **Params:** strategy, learning rate, imbalance method, epochs, batch size, weight decay, warmup ratio, clip norm, seed, sample cap, longest token length, trainable/total parameter counts, device, base model + revision, and `data_version` (the ETL hash).
-- **Tags:** `data.version_hash`, `data.source_revision`, `data.rows_train/val`, `base_model.revision`, `stage`, `axis`, and `model_uri`. MLflow adds the git commit itself.
+- **Tags:** `data.version_hash`, `data.source_revision`, `data.rows_train/val`, `base_model.revision`, `stage` and `model_uri`. MLflow adds the git commit itself.
 - **Metrics:** per logging step `train_loss`, `grad_norm`, `learning_rate`; per epoch `eval_loss`, `eval_accuracy`, `eval_macro_f1`; summary `best_val_macro_f1`, `best_epoch`, `train_seconds`.
 - **Artifacts:** the model and tokenizer (`mlflow.transformers.log_model`, best-epoch weights), `val_per_class_report.csv`, `label_map.json`.
 

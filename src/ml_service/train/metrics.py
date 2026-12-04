@@ -9,6 +9,9 @@ import numpy as np
 from sklearn.metrics import accuracy_score, f1_score, precision_recall_fscore_support
 from transformers import EvalPrediction
 
+# the metric that picks the best epoch and the best run; Trainer reports it as eval_<name>
+SELECTION_METRIC = "macro_f1"
+
 
 def compute_metrics(prediction: EvalPrediction) -> dict[str, float]:
     """Trainer hook; the keys become eval_accuracy / eval_macro_f1 in the logs."""
@@ -19,7 +22,9 @@ def compute_metrics(prediction: EvalPrediction) -> dict[str, float]:
 def classification_metrics(predicted: np.ndarray, labels: np.ndarray) -> dict[str, float]:
     return {
         "accuracy": float(accuracy_score(labels, predicted)),
-        "macro_f1": float(f1_score(labels, predicted, average="macro", zero_division=0)),  # pyright: ignore[reportArgumentType]
+        SELECTION_METRIC: float(
+            f1_score(labels, predicted, average="macro", zero_division=0)  # pyright: ignore[reportArgumentType]
+        ),
     }
 
 
