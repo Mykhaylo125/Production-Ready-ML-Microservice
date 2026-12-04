@@ -1,0 +1,62 @@
+#ETL -> train stack. The serving service, profiles and the ordering proofs are added with the
+#containerization stage.
+name: ml-service
+
+services:
+  mlflow:
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
+    image: ml-service-mlflow
+    ports:
+      - "5000:5000" #MLflow UI and API on the host: http://localhost:5000
+    volumes:
+      - mlflow-data:/mlflow #backend store (SQLite) and artifact store
+    healthcheck:
+      #python, not curl: the slim image has no curl
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
+  etl:
+    build:
+      context: .
+      dockerfile: Dockerfile.etl
+    image: ml-service-etl
+    environment:
+      APP_ENV: prod
+    volumes:
+      - app-data:/data #SQLite data layer: ETL writes it, train reads it
+      - hf-cache:/hf-cache #dataset download cache
+    #one-shot batch job: no restart policy, it exits when done
+
+  train:
+    build:
+      context: .
+      dockerfile: Dockerfile.train
+    image: ml-service-train
+    depends_on:
+      etl:
+        condition: service_completed_successfully #ETL must exit 0 first
+      mlflow:
+        condition: service_healthy #accepting connections, not merely started
+    environment:
+      #prod profile: tracking_uri = http://mlflow:5000 (the service name, never localhost)
+      APP_ENV: prod
+      #CPU run: a small sample proves the pipeline in minutes. The default applies only when
+      #TRAIN_MAX_SAMPLES is unset; set it empty (TRAIN_MAX_SAMPLES=) to train on all rows
+      TRAINING__MAX_SAMPLES_PER_SPLIT: ${TRAIN_MAX_SAMPLES-1000}
+      TRAINING__EPOCHS: ${TRAIN_EPOCHS:-2}
+    volumes:
+      - app-data:/data #SQLite data layer written by ETL
+      - model-store:/models #exported model: what serving mounts
+      - hf-cache:/hf-cache #base model download, reused between runs
+
+volumes:
+  mlflow-data:
+  app-data:
+  model-store:
+  hf-cache:

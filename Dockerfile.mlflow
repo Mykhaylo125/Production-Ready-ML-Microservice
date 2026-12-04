@@ -1,0 +1,29 @@
+#MLflow tracking server: its own long-running service; training only talks to it over HTTP.
+#Artifacts are uploaded through the server (--serve-artifacts), so clients never need access to
+#the artifact volume.
+
+FROM python:3.14-slim AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.12.10 /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+WORKDIR /app
+#dependencies first: this layer is rebuilt only when pyproject.toml or uv.lock change
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --only-group mlflow
+
+FROM python:3.14-slim AS runtime
+RUN useradd --system --uid 10001 --home-dir /nonexistent --no-create-home mlflow \
+    && mkdir -p /mlflow/db /mlflow/artifacts \
+    && chown -R mlflow /mlflow
+COPY --from=builder /app/.venv /app/.venv
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
+USER mlflow
+WORKDIR /mlflow
+EXPOSE 5000
+#--allowed-hosts: MLflow 3 rejects Host headers it does not know (DNS-rebinding protection);
+#"mlflow:5000" is the name the other Compose services use
+CMD ["mlflow", "server", \
+     "--host", "0.0.0.0", "--port", "5000", \
+     "--backend-store-uri", "sqlite:////mlflow/db/mlflow.db", \
+     "--serve-artifacts", "--artifacts-destination", "/mlflow/artifacts", \
+     "--allowed-hosts", "localhost:5000,127.0.0.1:5000,mlflow:5000"]
