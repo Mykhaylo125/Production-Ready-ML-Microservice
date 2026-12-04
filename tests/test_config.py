@@ -117,6 +117,24 @@ def test_missing_file_names_it(config_dir: Path, name: str):
         ("api: [unclosed\n", r"Malformed YAML in .*dev\.yaml"),
         ("- a\n- b\n", r"dev\.yaml: top level must be a mapping, got list"),
         ("database:\n  path: [a, b]\n", r"database\.path"),  # not a string: never anchored
+        ("training:\n  experiments: []\n", r"training\.experiments"),
+        (
+            "training:\n  experiments:\n"
+            "    - {name: a, strategy: full, learning_rate: 1e-5, imbalance: none}\n"
+            "    - {name: a, strategy: head_only, learning_rate: 1e-3, imbalance: none}\n",
+            r"experiment names must be unique",
+        ),
+        (
+            "training:\n  experiments:\n"
+            "    - {name: a, strategy: everything, learning_rate: 1e-5, imbalance: none}\n",
+            r"training\.experiments\.0\.strategy",
+        ),
+        (
+            "training:\n  experiments:\n"
+            "    - {name: a, strategy: full, learning_rate: 0, imbalance: none}\n",
+            r"training\.experiments\.0\.learning_rate",
+        ),
+        ("training:\n  warmup_ratio: 1.0\n", r"training\.warmup_ratio"),
     ],
 )
 def test_invalid_profile_content_fails_clearly(config_dir: Path, dev_yaml: str, expected: str):
@@ -192,3 +210,13 @@ def test_empty_env_value_for_a_required_field_still_fails(
     monkeypatch.setenv("API__PORT", "")
     with pytest.raises(ConfigError, match=r"api\.port"):
         get_settings()
+
+
+def test_relative_export_dir_is_anchored_to_project_root_and_absolute_is_left_alone(
+    tmp_path: Path, config_dir: Path
+):
+    assert get_settings().training.export_dir == PROJECT_ROOT / "models"
+
+    (config_dir / "dev.yaml").write_text(f"training:\n  export_dir: {tmp_path / 'out'}\n")
+    get_settings.cache_clear()
+    assert get_settings().training.export_dir == tmp_path / "out"

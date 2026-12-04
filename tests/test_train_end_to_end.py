@@ -10,14 +10,20 @@ import pytest
 from mlflow import MlflowClient
 from sqlalchemy import Engine
 from train_helpers import INTENT_NAMES, seed_dataset, tiny_model, tiny_tokenizer
-from transformers import AutoTokenizer, DistilBertForSequenceClassification
+from transformers import (
+    AutoTokenizer,
+    DistilBertForSequenceClassification,
+    TrainerControl,
+    TrainerState,
+    TrainingArguments,
+)
 
 from ml_service.config import get_settings
 from ml_service.train import __main__ as train_main
 from ml_service.train import experiments
 from ml_service.train.errors import TrainingError
 from ml_service.train.promote import MANIFEST_NAME, promote
-from ml_service.train.tracking import BEST_METRIC
+from ml_service.train.tracking import BEST_METRIC, MlflowMetricsCallback
 
 DATA_VERSION = "f" * 64
 # the tests own their experiments: editing configs/default.yaml must never break them
@@ -68,6 +74,7 @@ def test_every_experiment_is_a_run_tied_to_the_data_version(tracked: MlflowClien
         assert run.data.params["seed"] == "42"
         assert 0 <= run.data.metrics[BEST_METRIC] <= 1
         assert "eval_macro_f1" in run.data.metrics
+        assert "train_loss" in run.data.metrics
         assert "train_seconds" in run.data.metrics
         assert run.data.tags["model_uri"]
     trainable = {r.info.run_name: int(r.data.params["trainable_params"]) for r in runs}
@@ -127,3 +134,67 @@ def test_promote_without_runs_is_a_clear_error(tracked: MlflowClient):
 def test_main_exit_codes(tracked: MlflowClient, restore_root_logger: None):
     assert train_main.main(["run", "--experiment", "head"]) == 0
     assert train_main.main(["run", "--experiment", "nope"]) == 1
+
+
+def test_all_runs_the_experiments_then_promotes(tracked: MlflowClient, restore_root_logger: None):
+    assert train_main.main(["all"]) == 0
+
+    name = get_settings().mlflow.registered_model_name
+    assert tracked.get_model_version_by_alias(name, "champion").version
+    assert len(_runs(tracked)) == len(EXPERIMENTS)
+
+
+@pytest.fixture
+def keep_caplog(monkeypatch: pytest.MonkeyPatch) -> None:
+    # configure_logging(force=True) would replace the root handlers, caplog's included
+    monkeypatch.setattr(train_main, "configure_logging", lambda _: None)
+
+
+def test_expected_failures_are_one_logged_line_without_a_traceback(
+    tracked: MlflowClient, keep_caplog: None, caplog: pytest.LogCaptureFixture
+):
+    # nothing has been trained yet, so there is no run to promote
+    mlflow.set_tracking_uri(get_settings().mlflow.tracking_uri)
+    mlflow.set_experiment(get_settings().mlflow.experiment_name)
+
+    assert train_main.main(["promote"]) == 1
+
+    (record,) = [r for r in caplog.records if r.name == train_main.__name__]
+    assert "No finished run" in record.getMessage()
+    assert record.exc_info is None
+
+
+def test_unexpected_failures_keep_their_traceback(
+    tracked: MlflowClient,
+    keep_caplog: None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def boom(*_: object) -> None:
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(train_main, "run_experiments", boom)
+
+    assert train_main.main(["run"]) == 1
+
+    assert any(r.exc_info and "disk on fire" in str(r.exc_info[1]) for r in caplog.records)
+
+
+def test_metrics_callback_logs_numbers_only_and_names_the_loss_train_loss(
+    tracked: MlflowClient, tmp_path: Path
+):
+    mlflow.set_tracking_uri(get_settings().mlflow.tracking_uri)
+    mlflow.set_experiment(get_settings().mlflow.experiment_name)
+    callback = MlflowMetricsCallback()
+
+    with mlflow.start_run() as run:
+        callback.on_log(
+            TrainingArguments(output_dir=str(tmp_path)),
+            TrainerState(global_step=7),
+            TrainerControl(),
+            logs={"loss": 1.5, "grad_norm": 0.25, "note": "not a number"},
+        )
+
+    history = tracked.get_metric_history(run.info.run_id, "train_loss")
+    assert [(m.step, m.value) for m in history] == [(7, 1.5)]
+    assert tracked.get_run(run.info.run_id).data.metrics.keys() == {"train_loss", "grad_norm"}

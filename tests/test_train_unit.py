@@ -9,7 +9,7 @@ from train_helpers import INTENT_NAMES, seed_dataset, tiny_model, tiny_tokenizer
 from transformers import EvalPrediction
 
 from ml_service.config import get_settings
-from ml_service.db.models import Split
+from ml_service.db.models import DatasetVersion, Intent, Sample, Split
 from ml_service.db.session import session_scope
 from ml_service.train.data import (
     TokenizedDataset,
@@ -18,6 +18,7 @@ from ml_service.train.data import (
     resolve_dataset_version,
 )
 from ml_service.train.errors import TrainingError
+from ml_service.train.experiments import select_experiments
 from ml_service.train.metrics import compute_metrics, per_class_report_csv
 from ml_service.train.model import apply_strategy, count_parameters
 from ml_service.train.trainer import build_training_args, weighted_cross_entropy
@@ -170,3 +171,38 @@ def test_resolve_prefers_the_pinned_version(engine: Engine):
         assert resolve_dataset_version(session, cfg).version_hash == "b" * 64  # newest loaded
         pinned = cfg.model_copy(update={"dataset_version": "a" * 64})
         assert resolve_dataset_version(session, pinned).version_hash == "a" * 64
+
+
+def test_select_experiments_keeps_the_requested_order_and_defaults_to_all(engine: Engine):
+    settings = get_settings()
+    configured = [e.name for e in settings.training.experiments]
+
+    assert [e.name for e in select_experiments(settings, None)] == configured
+    assert [e.name for e in select_experiments(settings, [])] == configured
+    reversed_two = list(reversed(configured))[:2]
+    assert [e.name for e in select_experiments(settings, reversed_two)] == reversed_two
+
+
+def test_a_version_without_a_split_is_reported_with_its_row_counts(engine: Engine):
+    with session_scope(engine) as session:
+        version = DatasetVersion(
+            version_hash="c" * 64, source_name="s", source_revision="r", row_count=1
+        )
+        session.add(version)
+        session.add(Intent(id=0, name="only"))
+        session.flush()
+        session.add(
+            Sample(dataset_version_id=version.id, text="t", intent_id=0, split=Split.TRAIN.value)
+        )
+
+    with pytest.raises(TrainingError, match=r"empty split.*'val': 0"):
+        load_split_data(engine, get_settings().training, (Split.TRAIN, Split.VAL))
+
+
+def test_non_contiguous_intent_ids_are_rejected(engine: Engine):
+    seed_dataset(engine)
+    with session_scope(engine) as session:
+        session.add(Intent(id=7, name="gap"))  # ids 0,1,2 and 7: output index 3 has no intent
+
+    with pytest.raises(TrainingError, match="not contiguous"):
+        load_split_data(engine, get_settings().training, (Split.TRAIN,))
