@@ -26,12 +26,26 @@ build-backend = "uv_build"
 #dist name differs from the import package, so uv_build needs it spelled out
 module-name = "ml_service"
 
+#a plain `uv sync` installs everything for development; the Dockerfiles pick groups explicitly
+[tool.uv]
+default-groups = ["dev", "train", "mlflow"]
+
 [dependency-groups]
 dev = [
     "pre-commit>=4.7.0",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
+]
+mlflow = [
+    "mlflow>=3.18.0",
+]
+train = [
+    "accelerate>=1.16.0",
+    "mlflow-skinny>=3.18.0",
+    "pandas>=3.1.2",
+    "torch>=2.15.0",
+    "transformers>=5.25.1",
 ]
 
 [tool.ruff]
@@ -52,3 +66,13 @@ typeCheckingMode = "standard"
 include = ["src", "tests"]
 venvPath = "."
 venv = ".venv" #lets pyright resolve uv's environment
+
+#Linux (the Docker images) gets CPU-only torch: the default Linux wheel bundles CUDA libraries
+#(gigabytes) that a container without a GPU can never use. macOS resolves from PyPI as usual.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
