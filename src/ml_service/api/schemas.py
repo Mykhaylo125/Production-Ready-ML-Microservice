@@ -2,7 +2,9 @@
 
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
+
+from ml_service.manifest import ModelLineage
 
 # returned instead of an intent when the model is not confident enough (closed-set classifier)
 UNKNOWN_INTENT = "unknown"
@@ -20,18 +22,9 @@ class PredictResponse(BaseModel):
     request_id: str
 
 
-class ModelInfo(BaseModel):
+class ModelInfo(ModelLineage):
     """Lineage of the loaded artifact: proof that fine-tuned weights, not the base model, serve."""
 
-    registered_model: str
-    version: str
-    run_id: str
-    run_name: str
-    data_version: str
-    base_model: str
-    base_model_revision: str
-    val_macro_f1: float
-    test_metrics: dict[str, float]
     num_intents: int
     device: str
 
@@ -49,6 +42,4 @@ class ErrorBody(BaseModel):
 
 
 class ErrorResponse(BaseModel):
-    model_config = ConfigDict(title="ErrorResponse")
-
     error: ErrorBody

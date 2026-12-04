@@ -60,12 +60,15 @@ class ModelSettings(_Section):
     revision: str = Field(min_length=7)
 
 
+DevicePreference = Literal["auto", "cpu", "mps"]
+
+
 class ServingSettings(_Section):
     # exported models live in <model_root>/<mlflow.registered_model_name>/<model_version>/
     model_root: Path
     # an exact version, never "latest": what the service answers with must be reproducible
     model_version: str = Field(min_length=1)
-    device: Literal["auto", "cpu", "mps"]
+    device: DevicePreference
     # softmax confidence below this is answered as "unknown" (the model is closed-set)
     min_confidence: float = Field(ge=0, le=1)
     # requests allowed to wait for the single inference worker; more are rejected with a 503

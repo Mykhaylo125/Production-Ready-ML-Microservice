@@ -14,12 +14,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from ml_service.api.request_id import REQUEST_ID_HEADER, get_request_id
 from ml_service.api.schemas import ErrorBody, ErrorDetail, ErrorResponse
 
 logger = getLogger(__name__)
-
-REQUEST_ID_HEADER = "X-Request-ID"
-UNKNOWN_REQUEST_ID = "-"  # the error happened before the middleware could assign one
 
 
 class ApiError(Exception):
@@ -34,7 +32,7 @@ class ApiError(Exception):
 
 
 class InvalidInputError(ApiError):
-    status_code = HTTPStatus.UNPROCESSABLE_ENTITY
+    status_code = HTTPStatus.UNPROCESSABLE_CONTENT
     code = "invalid_input"
 
 
@@ -62,10 +60,6 @@ class StartupError(Exception):
     """The service cannot start: the model artifact or the database does not match the config."""
 
 
-def _request_id(request: Request) -> str:
-    return getattr(request.state, "request_id", UNKNOWN_REQUEST_ID)
-
-
 def _error_response(
     request: Request,
     status: HTTPStatus,
@@ -73,7 +67,7 @@ def _error_response(
     message: str,
     details: list[ErrorDetail] | None = None,
 ) -> JSONResponse:
-    request_id = _request_id(request)
+    request_id = get_request_id(request)
     body = ErrorResponse(
         error=ErrorBody(code=code, message=message, request_id=request_id, details=details)
     )
@@ -87,7 +81,13 @@ def _error_response(
 
 
 async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
-    logger.warning("%s: %s request_id=%s", exc.code, exc.message, _request_id(request))
+    request_id = get_request_id(request)
+    if exc.status_code == HTTPStatus.INTERNAL_SERVER_ERROR:
+        # a server-side fault: keep the traceback, including the chained cause behind the message
+        logger.error("%s: %s request_id=%s", exc.code, exc.message, request_id, exc_info=exc)
+    else:
+        # expected conditions (bad input, overload, timeout): no traceback needed
+        logger.warning("%s: %s request_id=%s", exc.code, exc.message, request_id)
     return _error_response(request, exc.status_code, exc.code, exc.message)
 
 
@@ -98,7 +98,7 @@ async def _handle_validation_error(request: Request, exc: RequestValidationError
     ]
     return _error_response(
         request,
-        HTTPStatus.UNPROCESSABLE_ENTITY,
+        HTTPStatus.UNPROCESSABLE_CONTENT,
         "validation_error",
         "The request is not valid",
         details,
@@ -115,7 +115,7 @@ async def _handle_http_error(request: Request, exc: StarletteHTTPException) -> J
 
 async def _handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
     # last-resort safety net at the app boundary: log everything, tell the client nothing internal
-    request_id = _request_id(request)
+    request_id = get_request_id(request)
     logger.error("Unhandled error request_id=%s", request_id, exc_info=exc)
     return _error_response(
         request, HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"

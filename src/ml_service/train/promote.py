@@ -22,6 +22,7 @@ from transformers import (
 
 from ml_service.config import Settings
 from ml_service.db.models import Split
+from ml_service.manifest import MANIFEST_NAME, Manifest
 from ml_service.train.data import DatasetInfo, SplitData, TokenizedDataset, read_split_data
 from ml_service.train.errors import TrainingError
 from ml_service.train.metrics import SELECTION_METRIC, classification_metrics
@@ -31,7 +32,6 @@ from ml_service.train.trainer import EVAL_BATCH_SIZE, predict_classes
 logger = getLogger(__name__)
 
 CHAMPION_ALIAS = "champion"
-MANIFEST_NAME = "manifest.json"
 
 
 @dataclass(frozen=True)
@@ -63,20 +63,20 @@ def promote(settings: Settings) -> Promotion:
     version = _register(settings, best, model_uri, test_data.info, test_metrics)
     name = settings.mlflow.registered_model_name
     export_path = settings.training.export_dir / name / version
-    manifest = {
-        "registered_model": name,
-        "version": version,
-        "run_id": best.info.run_id,
-        "run_name": best.info.run_name,
-        "data_version": test_data.info.version_hash,
-        "base_model": settings.model.name,
-        "base_model_revision": settings.model.revision,
-        "val_macro_f1": val_f1,
-        "test_metrics": test_metrics,
-        "intent_names": test_data.intent_names,
-    }
+    manifest = Manifest(
+        registered_model=name,
+        version=version,
+        run_id=best.info.run_id,
+        run_name=best.info.run_name,
+        data_version=test_data.info.version_hash,
+        base_model=settings.model.name,
+        base_model_revision=settings.model.revision,
+        val_macro_f1=val_f1,
+        test_metrics=test_metrics,
+        intent_names=test_data.intent_names,
+    )
     # the artifact must exist before the registry advertises it: the alias moves last
-    _export(export_path, model, tokenizer, manifest)
+    _export(export_path, model, tokenizer, manifest.model_dump())
     _publish(client, name, version, best.info.run_id, test_metrics)
     logger.info(
         "Registered %s v%s (alias %s), exported to %s", name, version, CHAMPION_ALIAS, export_path

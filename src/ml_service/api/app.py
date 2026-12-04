@@ -1,19 +1,18 @@
-"""Application factory: lifespan (startup/shutdown), request-id middleware, routes, errors."""
+"""Application factory: lifespan (startup/shutdown), middleware, routes, error handlers."""
 
 import asyncio
-import re
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from logging import getLogger
-from uuid import uuid4
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from ml_service.api.classifier import Classifier, IntentClassifier
-from ml_service.api.errors import REQUEST_ID_HEADER, StartupError, register_error_handlers
+from ml_service.api.errors import StartupError, register_error_handlers
 from ml_service.api.inference import InferenceRunner
+from ml_service.api.request_id import request_id_middleware
 from ml_service.api.routes import router
 from ml_service.api.services import Services
 from ml_service.config import Settings, get_settings
@@ -23,45 +22,46 @@ from ml_service.logging_setup import configure_logging
 
 logger = getLogger(__name__)
 
-# a client-supplied id is echoed into logs and headers, so only a conservative shape is accepted
-_VALID_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
-
 
 def create_app(classifier: Classifier | None = None) -> FastAPI:
     """Build the app; `classifier` replaces the real model (used by tests)."""
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        settings = get_settings()
-        configure_logging(settings.logging)
-        engine = create_db_engine(settings.database.path)
-        loaded: Classifier | None = None
-        try:
-            loaded = classifier or await asyncio.to_thread(_load_classifier, settings)
-            intent_ids = _check_intents(engine, loaded)
-            runner = InferenceRunner(
-                loaded, settings.api.request_timeout_seconds, settings.serving.max_pending_requests
-            )
-        except BaseException:
-            # a failed start must not leave the database or the weights open
-            await _release(loaded, engine)
-            raise
-        app.state.services = Services(settings, loaded, runner, engine, intent_ids)
-        logger.info("Service ready")
-        try:
+    async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+        # the stack releases what was acquired so far, in reverse order, both after a failed
+        # start and at shutdown
+        async with AsyncExitStack() as cleanup:
+            fastapi_app.state.services = await _start(cleanup, classifier)
+            logger.info("Service ready")
             yield
-        finally:
             # uvicorn has already stopped accepting and waited for in-flight requests (bounded by
-            # api.shutdown_timeout_seconds); now release resources, worker first
+            # api.shutdown_timeout_seconds); what follows is the cleanup
             logger.info("Shutting down")
-            await runner.shutdown()
-            await _release(loaded, engine)
 
     app = FastAPI(title="Banking intent classifier", version="1", lifespan=lifespan)
-    app.middleware("http")(_request_id_middleware)
+    app.middleware("http")(request_id_middleware)
     register_error_handlers(app)
     app.include_router(router)
     return app
+
+
+async def _start(cleanup: AsyncExitStack, injected: Classifier | None) -> Services:
+    """Open the database, load the model, start the worker; register how to undo each step."""
+    settings = get_settings()
+    configure_logging(settings.logging)
+
+    engine = create_db_engine(settings.database.path)
+    cleanup.callback(engine.dispose)
+
+    classifier = injected or await asyncio.to_thread(_load_classifier, settings)
+    cleanup.push_async_callback(asyncio.to_thread, classifier.close)
+    _check_intents(engine, classifier)
+
+    runner = InferenceRunner(
+        classifier, settings.api.request_timeout_seconds, settings.serving.max_pending_requests
+    )
+    cleanup.push_async_callback(runner.shutdown)  # runs first: the worker stops before the model
+    return Services(settings, classifier, runner, engine)
 
 
 def _load_classifier(settings: Settings) -> Classifier:
@@ -70,36 +70,17 @@ def _load_classifier(settings: Settings) -> Classifier:
     return IntentClassifier(model_dir, serving.model_version, serving.device)
 
 
-def _check_intents(engine: Engine, classifier: Classifier) -> dict[str, int]:
+def _check_intents(engine: Engine, classifier: Classifier) -> None:
     """The database and the model must agree on which id means which intent."""
     try:
         with session_scope(engine) as session:
             stored = load_intent_names(session)
     except SQLAlchemyError as exc:
         raise StartupError(
-            "Cannot read the intents table: has the database been created by ETL?"
+            f"Cannot read the intents table ({type(exc).__name__}): has ETL created the database?"
         ) from exc
-    expected = dict(enumerate(classifier.manifest.intent_names))
-    if stored != expected:
+    if stored != dict(enumerate(classifier.manifest.intent_names)):
         raise StartupError(
             "The database intents do not match the model's: the model was trained on a different "
             "dataset than the one loaded by ETL"
         )
-    return {name: intent_id for intent_id, name in stored.items()}
-
-
-async def _release(classifier: Classifier | None, engine: Engine) -> None:
-    engine.dispose()
-    if classifier is not None:
-        await asyncio.to_thread(classifier.close)
-
-
-async def _request_id_middleware(
-    request: Request, call_next: Callable[[Request], Awaitable[Response]]
-) -> Response:
-    supplied = request.headers.get(REQUEST_ID_HEADER, "")
-    request_id = supplied if _VALID_REQUEST_ID.fullmatch(supplied) else uuid4().hex
-    request.state.request_id = request_id
-    response = await call_next(request)
-    response.headers[REQUEST_ID_HEADER] = request_id
-    return response

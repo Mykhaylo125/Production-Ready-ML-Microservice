@@ -15,4 +15,3 @@ class Services:
     classifier: Classifier
     runner: InferenceRunner
     engine: Engine
-    intent_ids: dict[str, int]

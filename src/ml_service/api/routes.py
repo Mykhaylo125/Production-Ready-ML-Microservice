@@ -1,12 +1,13 @@
 """Versioned HTTP routes (/api/v1)."""
 
 from logging import getLogger
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from sqlalchemy.exc import SQLAlchemyError
 
 from ml_service.api.errors import InvalidInputError, ModelUnavailableError
+from ml_service.api.request_id import get_request_id
 from ml_service.api.schemas import (
     UNKNOWN_INTENT,
     ErrorResponse,
@@ -29,18 +30,20 @@ _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
 }
 
 
-def _services(request: Request) -> Services:
+def _get_services(request: Request) -> Services:
     services = getattr(request.app.state, "services", None)
     if services is None:
         raise ModelUnavailableError("The service is starting up or shutting down")
     return services
 
 
+ServicesDep = Annotated[Services, Depends(_get_services)]
+
+
 @router.post("/predict", response_model=PredictResponse, responses=_ERROR_RESPONSES)
 async def predict(
-    body: PredictRequest, request: Request, background: BackgroundTasks
+    body: PredictRequest, request: Request, background: BackgroundTasks, services: ServicesDep
 ) -> PredictResponse:
-    services = _services(request)
     serving = services.settings.serving
     if len(body.text) > serving.max_text_chars:
         raise InvalidInputError(f"The text is longer than {serving.max_text_chars} characters")
@@ -48,7 +51,7 @@ async def predict(
     result = await services.runner.predict(body.text)
 
     is_unknown = result.confidence < serving.min_confidence
-    request_id = request.state.request_id
+    request_id = get_request_id(request)
     model_version = services.classifier.manifest.version
     # after the response is sent, so the client does not wait for the database
     background.add_task(
@@ -69,8 +72,7 @@ async def predict(
 
 
 @router.get("/model", response_model=ModelInfo)
-async def model_info(request: Request) -> ModelInfo:
-    services = _services(request)
+async def model_info(services: ServicesDep) -> ModelInfo:
     manifest = services.classifier.manifest
     return ModelInfo(
         **manifest.model_dump(exclude={"intent_names"}),

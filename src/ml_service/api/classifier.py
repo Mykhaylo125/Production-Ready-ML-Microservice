@@ -8,32 +8,16 @@ from pathlib import Path
 from typing import Protocol
 
 import torch
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ValidationError
 from transformers import AutoModelForSequenceClassification, AutoTokenizer, PreTrainedModel
 
 from ml_service.api.errors import InferenceError, StartupError
+from ml_service.config import DevicePreference
+from ml_service.manifest import MANIFEST_NAME, Manifest
 
 logger = getLogger(__name__)
 
-MANIFEST_NAME = "manifest.json"  # written by ml_service.train.promote
 WARMUP_TEXT = "warm up"
-
-
-class Manifest(BaseModel):
-    """What promote recorded about an exported version (extra keys are tolerated)."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    registered_model: str
-    version: str
-    run_id: str
-    run_name: str
-    data_version: str
-    base_model: str
-    base_model_revision: str
-    val_macro_f1: float
-    test_metrics: dict[str, float]
-    intent_names: list[str]
 
 
 @dataclass(frozen=True)
@@ -54,7 +38,7 @@ class Classifier(Protocol):
     def close(self) -> None: ...
 
 
-def resolve_device(preference: str) -> str:
+def resolve_device(preference: DevicePreference) -> str:
     if preference == "auto":
         return "mps" if torch.backends.mps.is_available() else "cpu"
     if preference == "mps" and not torch.backends.mps.is_available():
@@ -65,7 +49,9 @@ def resolve_device(preference: str) -> str:
 class IntentClassifier:
     """The fine-tuned model, loaded once and used read-only."""
 
-    def __init__(self, model_dir: Path, expected_version: str, device_preference: str) -> None:
+    def __init__(
+        self, model_dir: Path, expected_version: str, device_preference: DevicePreference
+    ) -> None:
         self.manifest = _read_manifest(model_dir)
         if self.manifest.version != expected_version:
             raise StartupError(
@@ -77,7 +63,6 @@ class IntentClassifier:
         model: PreTrainedModel = AutoModelForSequenceClassification.from_pretrained(model_dir)
         self._check_head(model, model_dir)
         self._model = model.to(self.device).eval()  # pyright: ignore[reportArgumentType]
-        self._intent_names = self.manifest.intent_names
         # the model's own limit, not the tokenizer config's: longer input would crash the forward
         self._max_length: int = model.config.max_position_embeddings
         self.predict(WARMUP_TEXT)  # first call pays one-off setup costs (e.g. MPS kernels)
@@ -113,7 +98,7 @@ class IntentClassifier:
             confidence, index = torch.softmax(logits, dim=-1).max(dim=-1)
         except (RuntimeError, ValueError) as exc:
             raise InferenceError("The model failed to process the input") from exc
-        return RawPrediction(int(index), self._intent_names[int(index)], float(confidence))
+        return RawPrediction(int(index), self.manifest.intent_names[int(index)], float(confidence))
 
     def close(self) -> None:
         """Drop the weights and, on the GPU, hand cached memory back to the system."""
