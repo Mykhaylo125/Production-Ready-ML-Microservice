@@ -234,3 +234,6 @@ CLAUDE.local.md
 
 # Database files (SQLite, WAL side files)
 /data/
+
+#Trained models exported by the promote step (the artifact serving loads)
+/models/

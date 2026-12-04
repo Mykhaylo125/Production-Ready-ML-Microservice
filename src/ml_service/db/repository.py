@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ml_service.db.models import DatasetVersion
+from ml_service.db.models import DatasetVersion, Intent, Sample, Split
 
 
 def current_dataset_version(session: Session) -> DatasetVersion | None:
@@ -23,3 +23,24 @@ def current_dataset_version(session: Session) -> DatasetVersion | None:
 def mark_dataset_version_loaded(version: DatasetVersion) -> None:
     """Record that ETL just (re)loaded this version, which makes it the current one."""
     version.loaded_at = datetime.now(UTC)
+
+
+def get_dataset_version(session: Session, version_hash: str) -> DatasetVersion | None:
+    return session.scalars(
+        select(DatasetVersion).where(DatasetVersion.version_hash == version_hash)
+    ).first()
+
+
+def load_samples(session: Session, version_id: int, split: Split) -> list[tuple[str, int]]:
+    """(text, intent_id) rows of one dataset version and split, in a stable order."""
+    query = (
+        select(Sample.text, Sample.intent_id)
+        .where(Sample.dataset_version_id == version_id, Sample.split == split.value)
+        .order_by(Sample.id)
+    )
+    return [(text, intent_id) for text, intent_id in session.execute(query)]
+
+
+def load_intent_names(session: Session) -> dict[int, str]:
+    """Intent id -> name; the id is also the model's output index."""
+    return {intent.id: intent.name for intent in session.scalars(select(Intent))}

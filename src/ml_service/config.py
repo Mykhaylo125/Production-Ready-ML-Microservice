@@ -14,10 +14,10 @@ directory, like any shell argument. Containers should set absolute values.
 from functools import lru_cache, reduce
 from logging import getLogger
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_settings import (
     BaseSettings,
     InitSettingsSource,
@@ -51,7 +51,9 @@ class ApiSettings(_Section):
 
 
 class ModelSettings(_Section):
+    # Hugging Face id of the base model, pinned by commit SHA like the dataset
     name: str
+    revision: str = Field(min_length=7)
 
 
 class LoggingSettings(_Section):
@@ -66,6 +68,7 @@ class DatabaseSettings(_Section):
 class MlflowSettings(_Section):
     tracking_uri: str
     experiment_name: str
+    registered_model_name: str
 
 
 class EtlSettings(_Section):
@@ -74,6 +77,42 @@ class EtlSettings(_Section):
     dataset_revision: str = Field(min_length=7)
     val_fraction: float = Field(gt=0, lt=1)
     seed: int
+
+
+TrainStrategy = Literal["head_only", "partial", "full"]
+ImbalanceMethod = Literal["none", "weighted_ce"]
+
+
+class ExperimentSettings(_Section):
+    """What differs between runs; everything shared lives in TrainingSettings."""
+
+    name: str
+    strategy: TrainStrategy
+    learning_rate: float = Field(gt=0)
+    imbalance: ImbalanceMethod
+
+
+class TrainingSettings(_Section):
+    epochs: int = Field(ge=1)
+    batch_size: int = Field(ge=1)
+    weight_decay: float = Field(ge=0)
+    warmup_ratio: float = Field(ge=0, lt=1)
+    max_grad_norm: float = Field(gt=0)
+    seed: int
+    # null = every row; a small value caps train, val and test alike for quick CPU/container runs
+    max_samples_per_split: int | None = Field(gt=0)
+    # null = the dataset version ETL loaded most recently
+    dataset_version: str | None
+    # where promote writes the deployable model (the artifact serving loads)
+    export_dir: Path
+    experiments: list[ExperimentSettings] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_experiment_names(self) -> Self:
+        names = [e.name for e in self.experiments]
+        if len(set(names)) != len(names):
+            raise ValueError(f"experiment names must be unique, got {names}")
+        return self
 
 
 class _Bootstrap(BaseSettings):
@@ -88,7 +127,11 @@ class _Bootstrap(BaseSettings):
 class Settings(BaseSettings):
     # top-level extra is "ignore" because .env may hold unrelated variables; unknown top-level
     # YAML keys are rejected explicitly in settings_customise_sources instead
-    model_config = SettingsConfigDict(env_file=ENV_FILE, env_nested_delimiter="__", extra="ignore")
+    # an empty value means None ("TRAINING__MAX_SAMPLES_PER_SPLIT=" removes the sample cap);
+    # on a field that is not nullable it fails validation instead of passing "" through
+    model_config = SettingsConfigDict(
+        env_file=ENV_FILE, env_nested_delimiter="__", env_parse_none_str="", extra="ignore"
+    )
 
     app_env: AppEnv = DEFAULT_APP_ENV
     api: ApiSettings
@@ -97,6 +140,7 @@ class Settings(BaseSettings):
     database: DatabaseSettings
     mlflow: MlflowSettings
     etl: EtlSettings
+    training: TrainingSettings
 
     @classmethod
     def settings_customise_sources(
@@ -161,13 +205,19 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+# YAML path settings that are anchored to the project root: (section, key)
+_PATH_KEYS = (("database", "path"), ("training", "export_dir"))
+
+
 def _anchor_paths(data: dict[str, Any]) -> dict[str, Any]:
-    """Make a relative database.path from YAML relative to the project root, not the cwd."""
-    database = data.get("database")
-    # non-string values are left for pydantic to reject with a field-level message
-    if isinstance(database, dict) and isinstance(database.get("path"), str):
-        return {**data, "database": {**database, "path": str(PROJECT_ROOT / database["path"])}}
-    return data
+    """Make relative path settings from YAML relative to the project root, not the cwd."""
+    anchored = dict(data)
+    for section, key in _PATH_KEYS:
+        values = anchored.get(section)
+        # non-string values are left for pydantic to reject with a field-level message
+        if isinstance(values, dict) and isinstance(values.get(key), str):
+            anchored[section] = {**values, key: str(PROJECT_ROOT / values[key])}
+    return anchored
 
 
 def _format_errors(exc: ValidationError) -> str:
