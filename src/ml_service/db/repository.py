@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ml_service.db.models import DatasetVersion, Intent, Sample, Split
+from ml_service.db.models import DatasetVersion, Intent, Prediction, Sample, Split
 
 
 def current_dataset_version(session: Session) -> DatasetVersion | None:
@@ -44,3 +44,24 @@ def load_samples(session: Session, version_id: int, split: Split) -> list[tuple[
 def load_intent_names(session: Session) -> dict[int, str]:
     """Intent id -> name; the id is also the model's output index."""
     return {intent.id: intent.name for intent in session.scalars(select(Intent))}
+
+
+def save_prediction(
+    session: Session,
+    *,
+    request_id: str,
+    input_text: str,
+    intent_id: int | None,
+    confidence: float,
+    model_version: str,
+) -> None:
+    """Record one served prediction; intent_id None means the API answered "unknown"."""
+    session.add(
+        Prediction(
+            request_id=request_id,
+            input_text=input_text,
+            intent_id=intent_id,
+            confidence=confidence,
+            model_version=model_version,
+        )
+    )

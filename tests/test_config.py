@@ -60,6 +60,37 @@ def test_database_path_from_env_is_taken_as_given(
     assert get_settings().database.path == Path("other/x.db")
 
 
+def test_serving_model_root_is_anchored_to_the_project_root_and_overridable(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path
+):
+    settings = get_settings()
+    assert settings.serving.model_root == PROJECT_ROOT / "models"
+    assert settings.serving.model_version == "2"  # an explicit pin, never "latest"
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("SERVING__MODEL_ROOT", "/models")
+    monkeypatch.setenv("SERVING__MODEL_VERSION", "1")
+    overridden = get_settings().serving
+    assert (overridden.model_root, overridden.model_version) == (Path("/models"), "1")
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("SERVING__MIN_CONFIDENCE", "1.5"),
+        ("SERVING__DEVICE", "cuda"),
+        ("SERVING__MAX_PENDING_REQUESTS", "0"),
+        ("API__REQUEST_TIMEOUT_SECONDS", "0"),
+    ],
+)
+def test_invalid_serving_values_fail_at_startup(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path, variable: str, value: str
+):
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(ConfigError, match=variable.lower().replace("__", ".")):
+        get_settings()
+
+
 def test_settings_are_cached(config_dir: Path):
     assert get_settings() is get_settings()
 
