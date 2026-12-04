@@ -32,12 +32,14 @@ Copy `.env.example` to `.env` and fill in values when configuration lands (stage
 ```text
 src/ml_service/   application code (src layout: imports always hit the installed package)
   config.py       typed settings    db/    ORM models, sessions, queries    etl/   extract, transform, load
+  train/          fine-tuning: data, model, trainer, MLflow tracking, promote
 configs/          YAML runtime configuration (default + per-profile overrides)
 migrations/       Alembic migrations: the only place the database schema is defined
 alembic.ini       Alembic settings (the database URL comes from the app config, not from here)
 tests/            test suite
 .pre-commit-config.yaml  commit-time checks (ruff, pyright)
 .github/pull_request_template.md  PR description structure
+Dockerfile.mlflow / Dockerfile.train, compose.yaml   MLflow tracking server and the training job
 pyproject.toml    project metadata, dependencies, tooling config
 uv.lock           pinned, cross-platform dependency resolution (commit it)
 .env.example      documented environment variables (the real .env is never committed)
@@ -71,7 +73,7 @@ commit again. Do not bypass with `--no-verify`; the hook is a local safety net, 
 All settings are loaded once by `ml_service.config.get_settings()` (typed with pydantic-settings); nothing else reads the environment.
 
 ```text
-configs/default.yaml   shared, non-secret settings (api, model, logging, database, mlflow, etl)
+configs/default.yaml   shared, non-secret settings (api, model, logging, database, mlflow, etl, training)
 configs/dev.yaml       overrides for the dev profile (e.g. DEBUG logging)
 configs/prod.yaml      overrides for the prod profile (e.g. JSON logs, listen on 0.0.0.0)
 .env                   local, never committed: APP_ENV and (later) secrets; see .env.example
@@ -83,6 +85,7 @@ configs/prod.yaml      overrides for the prod profile (e.g. JSON logs, listen on
   - The default config directory is `<project root>/configs`, and a relative `database.path` written in YAML (`data/app.db`) is anchored to the project root, so it is the same file whichever directory you run from.
   - `CONFIG_DIR`, `DATABASE__PATH` (and any other override) and `.env` are taken as given: a relative value is relative to the current directory.
   - Containers should set absolute values (`CONFIG_DIR`, `DATABASE__PATH`) instead of relying on where the package is installed.
+- **Empty means none:** an empty override such as `TRAINING__MAX_SAMPLES_PER_SPLIT=` is read as `None` (clears the sample cap); on a field that cannot be null it fails validation.
 - **Fail fast:** a missing file, unknown key, wrong type or unknown profile raises `ConfigError` at startup naming the offending field.
 - **Secrets** (API keys, credentials) go only in `.env`, never in `configs/`. Unknown keys in YAML are rejected, so a pasted secret fails startup.
 - These application profiles are unrelated to Docker Compose profiles, which only choose which services start.
@@ -156,6 +159,99 @@ Settings live in the `etl` section of `configs/default.yaml`: `dataset_name`, `d
 - **Safety nets:** `version_hash` and `(dataset_version_id, text)` are UNIQUE in the schema.
 
 **Logging.** Rows extracted; per step rows in / out / dropped (per split); per-split row counts, class count, smallest/largest class and imbalance ratio (max/min; per-class counts at DEBUG); time per stage and in total; a final line with the version hash and whether the run loaded or skipped. With the pinned revision the train set has an imbalance ratio of about 5.3 (28 to 149 rows per class), which is what the class-imbalance experiment in the fine-tuning stage starts from.
+
+## Fine-tuning
+
+`distilbert/distilbert-base-uncased` (pinned to a commit SHA in `model.revision`) is fine-tuned for 77-way intent classification on the dataset version ETL loaded. Training reads its rows from SQLite (`db/repository.py: load_samples`), never from a raw file. It is fully driven by the `training` section of `configs/default.yaml` and tracked in MLflow, which is the system of record for hyperparameters, metrics, the data version and the model versions.
+
+```bash
+docker compose up -d mlflow                                   # tracking server, UI at http://localhost:5000
+uv sync                                                        # dev + train + mlflow groups (see [tool.uv] default-groups)
+uv run python -m ml_service.train run                          # every experiment in training.experiments
+uv run python -m ml_service.train run --experiment full_ft     # just one (repeatable)
+uv run python -m ml_service.train promote                      # register + test once + export the best run
+uv run python -m ml_service.train all                          # run, then promote (what the container executes)
+```
+
+Exit code 0 means success; a failure is logged with its traceback and exits 1. Quick/CPU run: `TRAINING__MAX_SAMPLES_PER_SPLIT=256 TRAINING__EPOCHS=1 uv run python -m ml_service.train all` (the cap applies to train, val and test alike).
+
+### Method
+
+The Hugging Face `Trainer` owns the loop; the project only adds what it has no switch for.
+
+| Concern | Choice |
+|---|---|
+| Loss | Cross-entropy over the 77 logits, `L = -log softmax(z)_y`, in fp32. With `imbalance: weighted_ce`, class weights `w_c = N / (K * n_c)` (inverse frequency; all ones when balanced) via `compute_loss_func`, normalized by the sum of the weights in the batch. One imbalance correction at a time. |
+| Optimizer | AdamW with decoupled weight decay 0.01, not applied to biases and LayerNorm (Trainer default). Frozen parameters get no gradient. |
+| Schedule | Linear warmup over 6% of the steps, then linear decay to 0 (`warmup_steps` as a float is a ratio in Transformers 5). |
+| Regularization | Gradient clipping at global L2 norm 1.0. Dropout stays as in the pretrained config; it also stays active in frozen blocks, because `Trainer` calls `model.train()` on the whole model (harmless noise, noted, not fixed). |
+| Batching | Dynamic padding (`DataCollatorWithPadding`): each batch is padded to its longest sample. Tokenization truncates only at the model's own limit (512 positions), so nothing is cut earlier. The longest sample is logged as `max_token_len`. |
+| Attention | `attn_implementation="eager"`: PyTorch's fused attention rejects attention dropout on MPS (`NotImplementedError`). Same math, short inputs. |
+| Selection | Evaluated on the validation split every epoch; the epoch with the best **macro-F1** is restored (`load_best_model_at_end`). Macro-F1 weights all 77 intents equally; accuracy would let the large classes hide failures on small ones. |
+| Test split | Used once, in `promote`, for the chosen model only. It never influences selection. |
+| Reproducibility | One seed drives the head initialization, shuffling and the optional subsample. The head is seeded right before creation, so every experiment starts from identical weights. MPS is not bit-for-bit deterministic, so expect small metric differences between runs on the same data. |
+
+**Experiments (axis 1: how much of the network is trained).** Same seed, epochs, batch size and data version; only the strategy and its learning rate differ.
+
+| Name | Trainable | Learning rate |
+|---|---|---|
+| `head_only` | `pre_classifier` + `classifier` (encoder frozen: feature extraction baseline) | 1e-3 |
+| `partial_ft` | last 2 of 6 transformer blocks + head | 5e-5 |
+| `full_ft` | everything | 5e-5 |
+| `full_ft_weighted_ce` | everything, class-weighted cross-entropy (axis 2, on the best axis-1 strategy) | 5e-5 |
+
+The learning rates differ on purpose: a randomly initialized head on frozen features needs a much larger step than a pretrained encoder being nudged, so the head-only comparison has a learning-rate confound. Treat it as a baseline, not a controlled ablation. The class-imbalance axis (`imbalance: none | weighted_ce`) is configured per experiment; `full_ft_weighted_ce` repeats the winning `full_ft` with only the loss changed. Because it is listed here, a plain `train run` / `train all` runs all four experiments (about 35 minutes on CPU on the full data); use `--experiment NAME` to run a subset.
+
+### Results: experiment comparison
+
+Run in Docker on CPU through Compose (`TRAIN_MAX_SAMPLES= TRAIN_EPOCHS=4`): all rows of data version `7cc353ac1950` (7993 train, 1999 val), seed 42, batch size 32, 4 epochs, longest sample 98 tokens. Validation macro-F1 per epoch is the selection metric; all three runs are in the MLflow experiment `ml-service`.
+
+| Run | Trainable parameters | LR | Val macro-F1 per epoch (1-4) | Best val macro-F1 | Val accuracy | Train time (CPU) |
+|---|---|---|---|---|---|---|
+| `head_only` | 0.65M | 1e-3 | 0.272, 0.501, 0.596, 0.624 | 0.624 | 0.646 | 268 s |
+| `partial_ft` | 14.8M | 5e-5 | 0.571, 0.772, 0.842, 0.853 | 0.853 | 0.867 | 407 s |
+| `full_ft` | 67.0M | 5e-5 | 0.713, 0.854, 0.886, 0.894 | 0.894 | 0.900 | 679 s |
+| `full_ft_weighted_ce` | 67.0M | 5e-5 | 0.730, 0.857, 0.889, 0.901 | **0.901** | 0.904 | 714 s |
+
+**What changed and why.** The only thing that differed between runs is how much of DistilBERT is allowed to learn (and the learning rate that suits it). `head_only` is the baseline: the pretrained encoder is frozen and only the classification head is trained, which tests whether the pretrained features already separate 77 banking intents. They do not: the head alone reaches 0.62 macro-F1. Unfreezing the last two transformer blocks (`partial_ft`) adds 14M trainable parameters and gains 23 points, because the top blocks can now re-purpose general language features for intent distinctions such as `card_arrival` against `card_delivery_estimate`. Training everything (`full_ft`) gains a further 4 points at 1.7x the training time, so the returns diminish: most of the benefit comes from adapting the upper layers. `full_ft` was selected because it has the best validation macro-F1; its extra training time is the price of those last points. The head-only learning rate (1e-3) is deliberately 20x higher than the others, so that comparison has a learning-rate confound, and every model was still improving at epoch 4 (the best epoch was the last one for all three), so the absolute numbers are under-trained rather than converged. With a single seed, differences below about one point should not be read as real; the gaps here are much larger than that.
+
+**Axis 2: class imbalance.** `full_ft_weighted_ce` repeats the winning `full_ft` with one change, inverse-frequency class weights in the cross-entropy (`w_c = N / (K * n_c)`, so a class with a fifth of the average size counts five times as much per example). The train split has a max/min class ratio of 5.3, so rare intents contribute little to the plain loss, and macro-F1 is exactly the metric that exposes that. Result: best validation macro-F1 rose from 0.894 to 0.901 (+0.7 points) and validation accuracy from 0.900 to 0.904, at 5% more training time. That is a small effect, and it comes from a single seed, so it is evidence that weighting does not hurt and probably helps slightly, not proof of a gain. The imbalance here is mild, and the other candidates (weighted sampling, downsampling) were not run.
+
+**Selected model.** By the rule "highest validation macro-F1", `promote` picked `full_ft_weighted_ce` and registered it as `banking-intent-classifier` version 2 (alias `champion`), evaluated once on the test split: **macro-F1 0.915, accuracy 0.915**. Version 1 is the earlier `full_ft` selection (test macro-F1 0.912, accuracy 0.912); it stays in the registry, only the alias moved. The 0.3-point test difference confirms the direction but is within what a different seed could change. The test set is the official, almost perfectly balanced split (39-40 rows per class), while the validation split inherits the training imbalance (7-38 rows per class), which is why test macro-F1 is higher and validation macro-F1 is the noisier of the two. Both versions were scored on the test split, but selection used validation only; the test numbers never decided anything.
+
+### What MLflow records
+
+Each experiment is one run (`mlflow.set_tracking_uri(settings.mlflow.tracking_uri)`, passed explicitly, never through `MLFLOW_TRACKING_URI`; under Compose the URI is `http://mlflow:5000`, the service name).
+
+- **Params:** strategy, learning rate, imbalance method, epochs, batch size, weight decay, warmup ratio, clip norm, seed, sample cap, longest token length, trainable/total parameter counts, device, base model + revision, and `data_version` (the ETL hash).
+- **Tags:** `data.version_hash`, `data.source_revision`, `data.rows_train/val`, `base_model.revision`, `stage`, `axis`, and `model_uri`. MLflow adds the git commit itself.
+- **Metrics:** per logging step `train_loss`, `grad_norm`, `learning_rate`; per epoch `eval_loss`, `eval_accuracy`, `eval_macro_f1`; summary `best_val_macro_f1`, `best_epoch`, `train_seconds`.
+- **Artifacts:** the model and tokenizer (`mlflow.transformers.log_model`, best-epoch weights), `val_per_class_report.csv`, `label_map.json`.
+
+The model is named by a pinned `pip_requirements` list because MLflow's own inference wants packages this project does not use (`torchvision`). MLflow 3 no longer supports the file store, so the server uses SQLite.
+
+**Artifacts go through the tracking server.** The server runs with `--serve-artifacts --artifacts-destination /mlflow/artifacts`, so clients upload over HTTP (`/api/2.0/mlflow-artifacts/...`) and never need a path that exists only inside the training container. Runs are created with the artifact root `mlflow-artifacts:/`. After a run there is no `mlruns/` directory next to the code; the files are in the `mlflow-data` volume. MLflow 3 rejects unknown `Host` headers, so `Dockerfile.mlflow` lists `mlflow:5000` in `--allowed-hosts`.
+
+### Choosing and registering the best run
+
+`promote` selects, among finished runs with the same data version and sample cap, the one with the highest `best_val_macro_f1`, loads its model, evaluates it once on the test split, registers it as a new version of `mlflow.registered_model_name` and gives it the `champion` alias (aliases replace the deprecated registry stages). The model version carries the tags `data.version_hash`, `data.source_revision`, `base_model.revision`, `run_id`, `val_macro_f1` and `test_macro_f1`, so for any version the question "exactly what data trained this?" is answered by its tags. Running `promote` again registers another version.
+
+### How the model is loaded at serving time
+
+`promote` also exports the registered version to `training.export_dir/<registered_model>/<version>/` (default `models/banking-intent-classifier/1/`): a standard Hugging Face directory (`model.safetensors`, `config.json`, tokenizer files) plus `manifest.json` (registered version, run id, data version, base model and revision, validation and test metrics, intent names). Serving loads exactly that directory, named in its configuration, with `AutoModelForSequenceClassification.from_pretrained(path)`, from a shared volume. It does not contact MLflow and does not need the training container. The directory is written to a temporary name and renamed into place, so a reader never sees a half-written model. `manifest.json` is the proof that the API serves the fine-tuned weights and not the pretrained base model.
+
+### Docker
+
+`Dockerfile.mlflow` (tracking server) and `Dockerfile.train` (the job) are multi-stage uv builds with a non-root user and the dependency layer before the code. The train image uses CPU-only PyTorch (a `[tool.uv.sources]` rule applies to Linux only; macOS resolves from PyPI) and runs `python -m ml_service.train all`. Docker on macOS cannot use the Apple GPU, so container runs are CPU and use a small sample by default (`TRAIN_MAX_SAMPLES=1000`, `TRAIN_EPOCHS=2`; `TRAIN_MAX_SAMPLES=` set empty trains on all rows, the same as `TRAINING__MAX_SAMPLES_PER_SPLIT=` outside Compose); a native run on MPS is faster against the same MLflow container. Measured on a 15-CPU Docker VM, full fine-tuning ran at about 42 training samples/s (head-only about 78), i.e. roughly 3 minutes per epoch on the full train split.
+
+```bash
+docker compose config -q            # validate the Compose file
+docker compose up -d mlflow         # tracking server (healthcheck on /health)
+docker compose run --rm train       # ETL (must exit 0) -> MLflow healthy -> train + promote
+TRAIN_MAX_SAMPLES= TRAIN_EPOCHS=4 docker compose run --rm train   # all rows, 4 epochs
+```
+
+`train` depends on `etl` (`service_completed_successfully`) and on `mlflow` (`service_healthy`), so `docker compose run --rm train` starts whatever is missing, in order. The `etl` service applies the migrations and loads the data into the `app-data` volume (idempotent, so re-running it is a no-op); `train` reads that volume and writes the export to `model-store`. The serving service, profiles and the proofs that the ordering holds come with the containerization stage.
 
 ## Dependencies
 
