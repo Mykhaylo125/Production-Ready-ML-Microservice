@@ -10,9 +10,9 @@ from mlflow.entities import Run
 from train_helpers import tiny_model, tiny_tokenizer
 
 from ml_service.config import get_settings
+from ml_service.manifest import MANIFEST_NAME
 from ml_service.train.errors import TrainingError
 from ml_service.train.promote import (
-    MANIFEST_NAME,
     _best_run,
     _export,
     _model_uri,

@@ -4,7 +4,8 @@ import time
 
 from train_helpers import INTENT_NAMES
 
-from ml_service.api.classifier import Manifest, RawPrediction
+from ml_service.api.classifier import RawPrediction
+from ml_service.manifest import Manifest
 
 
 def make_manifest(version: str = "2", intent_names: list[str] | None = None) -> Manifest:

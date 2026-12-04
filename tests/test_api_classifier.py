@@ -5,8 +5,9 @@ import pytest
 from api_helpers import make_manifest
 from train_helpers import INTENT_NAMES, tiny_model, tiny_tokenizer
 
-from ml_service.api.classifier import MANIFEST_NAME, IntentClassifier
+from ml_service.api.classifier import IntentClassifier, resolve_device
 from ml_service.api.errors import StartupError
+from ml_service.manifest import MANIFEST_NAME
 
 
 def export(directory: Path, *, labeled: bool = True, version: str = "2") -> Path:
@@ -58,3 +59,31 @@ def test_a_broken_manifest_is_a_startup_error(tmp_path: Path):
 
     with pytest.raises(StartupError, match="Invalid"):
         IntentClassifier(tmp_path, "2", "cpu")
+
+
+def test_extra_manifest_keys_do_not_break_loading(tmp_path: Path):
+    export(tmp_path)
+    manifest = json.loads((tmp_path / MANIFEST_NAME).read_text())
+    (tmp_path / MANIFEST_NAME).write_text(json.dumps({**manifest, "alias": "champion"}))
+
+    IntentClassifier(tmp_path, "2", "cpu").close()
+
+
+@pytest.mark.parametrize(("available", "expected"), [(True, "mps"), (False, "cpu")])
+def test_auto_device_uses_the_gpu_only_when_present(
+    monkeypatch: pytest.MonkeyPatch, available: bool, expected: str
+):
+    monkeypatch.setattr("torch.backends.mps.is_available", lambda: available)
+
+    assert resolve_device("auto") == expected
+
+
+def test_an_explicit_gpu_request_without_a_gpu_is_a_startup_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr("torch.backends.mps.is_available", lambda: False)
+
+    with pytest.raises(StartupError, match="not available"):
+        resolve_device("mps")
+
+    assert resolve_device("cpu") == "cpu"  # an explicit cpu is always honoured

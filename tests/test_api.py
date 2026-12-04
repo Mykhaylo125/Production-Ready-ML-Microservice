@@ -1,3 +1,4 @@
+import asyncio
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -22,13 +23,22 @@ ClientFactory = Callable[..., TestClient]
 
 
 @pytest.fixture
+def running_clients() -> Iterator[ExitStack]:
+    """Owns the running clients: closing it triggers their shutdown (a repeat close is a no-op)."""
+    with ExitStack() as exit_stack:
+        yield exit_stack
+
+
+@pytest.fixture
 def make_client(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, restore_root_logger: None
-) -> Iterator[ClientFactory]:
+    engine: Engine,
+    running_clients: ExitStack,
+    monkeypatch: pytest.MonkeyPatch,
+    restore_root_logger: None,
+) -> ClientFactory:
     """Client for an app wired to a fake classifier and the migrated test database."""
     with session_scope(engine) as session:
         session.add_all(Intent(id=i, name=n) for i, n in enumerate(INTENT_NAMES))
-    stack = ExitStack()
 
     def factory(
         classifier: FakeClassifier | None = None,
@@ -41,10 +51,11 @@ def make_client(
         get_settings.cache_clear()
         app = create_app(classifier or FakeClassifier())
         client = TestClient(app, raise_server_exceptions=raise_server_exceptions)
-        return stack.enter_context(client)  # runs the lifespan (startup now, shutdown at teardown)
+        return running_clients.enter_context(
+            client
+        )  # runs the lifespan (startup now, shutdown on close)
 
-    yield factory
-    stack.close()
+    return factory
 
 
 def stored(engine: Engine) -> list[Prediction]:
@@ -183,7 +194,10 @@ def test_a_failing_audit_write_does_not_fail_the_prediction(
     logged: list[str] = []
     monkeypatch.setattr("ml_service.api.routes.save_prediction", broken)
     # the app reconfigures logging at startup (dropping caplog's handler), so spy on the call
-    spy = lambda msg, *_: logged.append(msg)  # noqa: E731
+
+    def spy(msg: str, *_: object) -> None:
+        logged.append(msg)
+
     monkeypatch.setattr("ml_service.api.routes.logger.exception", spy)
 
     response = make_client().post(PREDICT, json={"text": "x"})
@@ -225,7 +239,9 @@ def test_requests_before_startup_get_a_503(engine: Engine):
     assert response.json()["error"]["code"] == "model_unavailable"
 
 
-def test_shutdown_releases_the_model_and_the_database(make_client, monkeypatch: pytest.MonkeyPatch):
+def test_shutdown_releases_the_model_and_the_database(
+    make_client, running_clients: ExitStack, monkeypatch: pytest.MonkeyPatch
+):
     disposed: list[Engine] = []
     original = Engine.dispose
     monkeypatch.setattr(
@@ -235,12 +251,63 @@ def test_shutdown_releases_the_model_and_the_database(make_client, monkeypatch: 
     client = make_client(fake)
     services = client.app.state.services  # pyright: ignore[reportAttributeAccessIssue]
 
-    client.__exit__(None, None, None)  # shutdown, as uvicorn triggers it on SIGTERM
+    running_clients.close()  # shutdown, as uvicorn triggers it on SIGTERM
 
     assert fake.closed
     assert services.engine in disposed
     with pytest.raises(RuntimeError, match="after shutdown"):  # the worker thread is stopped
-        services.runner._executor.submit(lambda: None)
+        asyncio.run(services.runner.predict("x"))
+
+
+def test_a_server_side_error_is_logged_with_the_cause_behind_its_message(
+    make_client, monkeypatch: pytest.MonkeyPatch
+):
+    failure = InferenceError("The model failed to process the input")
+    failure.__cause__ = RuntimeError("tensor shape mismatch")
+    logged: list[BaseException] = []
+    monkeypatch.setattr(
+        "ml_service.api.errors.logger.error", lambda *_, exc_info: logged.append(exc_info)
+    )
+
+    make_client(FakeClassifier(error=failure)).post(PREDICT, json={"text": "x"})
+
+    assert [str(e.__cause__) for e in logged] == ["tensor shape mismatch"]
+
+
+def test_work_abandoned_after_a_timeout_still_counts_against_the_pending_cap(make_client):
+    # the caller gave up after 0.05 s, but the forward pass runs for 0.4 s
+    client = make_client(
+        FakeClassifier(delay=0.4),
+        SERVING__MAX_PENDING_REQUESTS=1,
+        API__REQUEST_TIMEOUT_SECONDS=0.05,
+    )
+
+    timed_out = client.post(PREDICT, json={"text": "x"})
+    while_still_running = client.post(PREDICT, json={"text": "x"})
+    time.sleep(0.5)
+    after_it_finished = client.post(PREDICT, json={"text": "x"})
+
+    assert timed_out.status_code == 504
+    assert while_still_running.json()["error"]["code"] == "service_overloaded"
+    assert after_it_finished.status_code == 504  # slot is free again (it times out, not overloaded)
+    assert after_it_finished.json()["error"]["code"] == "inference_timeout"
+
+
+def test_text_exactly_at_the_limit_is_accepted(make_client):
+    client = make_client(SERVING__MAX_TEXT_CHARS=10)
+
+    assert client.post(PREDICT, json={"text": "x" * 10}).status_code == 200
+
+
+def test_startup_fails_clearly_when_the_database_has_no_schema(raw_engine: Engine):
+    # raw_engine: a database file without any migration applied
+    get_settings.cache_clear()
+
+    with (
+        pytest.raises(StartupError, match="Cannot read the intents table"),
+        TestClient(create_app(FakeClassifier())),
+    ):
+        pass
 
 
 def test_startup_fails_and_cleans_up_when_database_and_model_disagree(
