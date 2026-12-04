@@ -107,13 +107,40 @@ def test_run_without_a_logged_model_or_metric_is_a_clear_error(client, experimen
         _val_macro_f1(bare)
 
 
-def test_export_writes_a_loadable_model_with_manifest_and_replaces_an_old_one(tmp_path: Path):
+def test_export_writes_a_loadable_model_with_manifest(tmp_path: Path):
     target = tmp_path / "models" / "name" / "3"
-    model, tokenizer = tiny_model(), tiny_tokenizer(tmp_path)
 
-    _export(target, model, tokenizer, {"version": "old"})
-    _export(target, model, tokenizer, {"version": "new"})
+    _export(target, tiny_model(), tiny_tokenizer(tmp_path), {"version": "3"})
 
-    assert json.loads((target / MANIFEST_NAME).read_text()) == {"version": "new"}
-    assert (target / "config.json").exists()
+    assert json.loads((target / MANIFEST_NAME).read_text()) == {"version": "3"}
+    assert (target / "model.safetensors").exists()
     assert not target.with_name("3.tmp").exists()  # no staging directory is left behind
+
+
+def test_export_never_replaces_an_existing_version(tmp_path: Path):
+    target = tmp_path / "models" / "name" / "3"
+    target.mkdir(parents=True)
+    (target / "model.safetensors").write_text("the bytes serving may be loading")
+
+    with pytest.raises(TrainingError, match=r"already exists.*immutable"):
+        _export(target, tiny_model(), tiny_tokenizer(tmp_path), {})
+
+    assert (target / "model.safetensors").read_text() == "the bytes serving may be loading"
+
+
+def test_a_failed_export_leaves_neither_target_nor_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target = tmp_path / "models" / "name" / "3"
+    tokenizer = tiny_tokenizer(tmp_path)
+
+    def disk_full(*_: object, **__: object) -> None:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(type(tokenizer), "save_pretrained", disk_full)
+
+    with pytest.raises(OSError, match="no space"):
+        _export(target, tiny_model(), tokenizer, {})
+
+    assert not target.exists()
+    assert not target.with_name("3.tmp").exists()

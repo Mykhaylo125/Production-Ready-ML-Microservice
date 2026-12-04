@@ -120,6 +120,7 @@ def test_promote_registers_the_best_run_and_exports_a_loadable_model(
     manifest = json.loads((exported / MANIFEST_NAME).read_text())
     assert manifest["data_version"] == DATA_VERSION
     assert manifest["intent_names"] == INTENT_NAMES
+    assert "alias" not in manifest  # a snapshot must not claim a state that changes later
     reloaded = DistilBertForSequenceClassification.from_pretrained(exported)
     assert reloaded.config.num_labels == len(INTENT_NAMES)  # pyright: ignore[reportAttributeAccessIssue]
 
@@ -198,3 +199,19 @@ def test_metrics_callback_logs_numbers_only_and_names_the_loss_train_loss(
     history = tracked.get_metric_history(run.info.run_id, "train_loss")
     assert [(m.step, m.value) for m in history] == [(7, 1.5)]
     assert tracked.get_run(run.info.run_id).data.metrics.keys() == {"train_loss", "grad_norm"}
+
+
+def test_the_alias_does_not_move_when_the_export_fails(tracked: MlflowClient, tmp_path: Path):
+    experiments.run_experiments(get_settings())
+    name = get_settings().mlflow.registered_model_name
+    stale = tmp_path / "models" / name / "1"  # the directory the first promotion would write
+    stale.mkdir(parents=True)
+
+    with pytest.raises(TrainingError, match="already exists"):
+        promote(get_settings())
+
+    # the version exists in the registry, but nothing advertises it as the champion
+    assert [v.version for v in tracked.search_model_versions(f"name='{name}'")] == [1]
+    with pytest.raises(mlflow.MlflowException):
+        tracked.get_model_version_by_alias(name, "champion")
+    assert list(stale.iterdir()) == []  # untouched

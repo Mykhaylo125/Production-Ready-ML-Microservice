@@ -60,13 +60,12 @@ def promote(settings: Settings) -> Promotion:
     test_metrics = _evaluate_on_test(model, tokenizer, test_data)
     logger.info("Test split (evaluated once): %s", test_metrics)
 
-    version = _register(client, settings, best, model_uri, test_data.info, test_metrics)
+    version = _register(settings, best, model_uri, test_data.info, test_metrics)
     name = settings.mlflow.registered_model_name
     export_path = settings.training.export_dir / name / version
     manifest = {
         "registered_model": name,
         "version": version,
-        "alias": CHAMPION_ALIAS,
         "run_id": best.info.run_id,
         "run_name": best.info.run_name,
         "data_version": test_data.info.version_hash,
@@ -76,7 +75,9 @@ def promote(settings: Settings) -> Promotion:
         "test_metrics": test_metrics,
         "intent_names": test_data.intent_names,
     }
+    # the artifact must exist before the registry advertises it: the alias moves last
     _export(export_path, model, tokenizer, manifest)
+    _publish(client, name, version, best.info.run_id, test_metrics)
     logger.info(
         "Registered %s v%s (alias %s), exported to %s", name, version, CHAMPION_ALIAS, export_path
     )
@@ -150,14 +151,13 @@ def _evaluate_on_test(
 
 
 def _register(
-    client: MlflowClient,
     settings: Settings,
     run: Run,
     model_uri: str,
     dataset: DatasetInfo,
     test_metrics: dict[str, float],
 ) -> str:
-    """New model version tagged with its lineage, the champion alias, test metrics on the run."""
+    """New model version tagged with its lineage; it is not the champion yet."""
     name = settings.mlflow.registered_model_name
     registered = mlflow.register_model(
         model_uri,
@@ -171,11 +171,16 @@ def _register(
             "test_macro_f1": f"{test_metrics[SELECTION_METRIC]:.4f}",
         },
     )
-    version = str(registered.version)  # an int in the returned object
+    return str(registered.version)  # an int in the returned object
+
+
+def _publish(
+    client: MlflowClient, name: str, version: str, run_id: str, test_metrics: dict[str, float]
+) -> None:
+    """Make the exported version the champion and record its test metrics on the source run."""
     client.set_registered_model_alias(name, CHAMPION_ALIAS, version)
     for metric, value in test_metrics.items():
-        client.log_metric(run.info.run_id, f"test_{metric}", value)
-    return version
+        client.log_metric(run_id, f"test_{metric}", value)
 
 
 def _export(
@@ -184,15 +189,25 @@ def _export(
     tokenizer: PreTrainedTokenizerBase,
     manifest: dict[str, Any],
 ) -> None:
-    """Write a self-contained model directory; serving loads it without MLflow.
+    """Write a self-contained, immutable model directory; serving loads it without MLflow.
 
-    Built next to the target and renamed into place, so a reader never sees a half-written model.
+    A version's directory is never replaced: serving pins an exact version, so changing its bytes
+    would silently change what that pin means. Built next to the target and renamed into place
+    (atomic on one filesystem), so a reader never sees a half-written model.
     """
+    if target.exists():
+        raise TrainingError(
+            f"Export directory {target} already exists and exported versions are immutable; "
+            "it is probably left over from an earlier registry, remove it and run promote again"
+        )
     staging = target.with_name(f"{target.name}.tmp")
-    shutil.rmtree(staging, ignore_errors=True)
+    shutil.rmtree(staging, ignore_errors=True)  # debris of an earlier failed export
     staging.mkdir(parents=True)
-    model.save_pretrained(staging)
-    tokenizer.save_pretrained(staging)
-    (staging / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    shutil.rmtree(target, ignore_errors=True)
-    staging.rename(target)
+    try:
+        model.save_pretrained(staging)
+        tokenizer.save_pretrained(staging)
+        (staging / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        staging.rename(target)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
