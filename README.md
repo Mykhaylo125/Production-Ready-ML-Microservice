@@ -277,8 +277,9 @@ The configuration names one exact artifact: `serving.model_root` (default `model
 
 - **Delivery mechanism:** the `model-store` named volume. The train service writes to it; the `api` service mounts it **read-only** at `/models`. Outside Compose it is just the `models/` directory.
 - **It is the fine-tuned model, not the base one.** Startup refuses to run unless the directory's `manifest.json` has the pinned version, and the model's head has exactly the manifest's intents with matching `id2label` (the pretrained base checkpoint has no 77-way head). It also checks the database's `intents` table against the manifest, so ids mean the same thing in the model and the data layer. `GET /api/v1/model` and the startup log return the lineage that proves it: registered version, MLflow run id, data version hash, base model revision, validation and test macro-F1.
+- **One schema for both sides:** `ml_service/manifest.py` defines the manifest (and `MANIFEST_NAME`) once; `promote` builds its manifest from it and the API validates against it, so the two cannot drift apart. Extra keys in a manifest are tolerated.
 - **No prompt template:** this is a classifier, not an LLM, so there is nothing to version-control beyond the model and tokenizer files.
-- Compose: the pin lives in `configs/default.yaml` (`"2"`, the champion of the recorded experiments). A model trained inside Compose on the small CPU sample is version 1 in a fresh registry, so run it with `MODEL_VERSION=1 docker compose up api`.
+- Compose: the pin lives in `configs/default.yaml` (`"2"`, the champion of the recorded experiments). A model trained inside Compose on the small CPU sample is version 1 in a fresh registry, so run it with `SERVING__MODEL_VERSION=1 docker compose up api`.
 
 ### Concurrency and timeouts
 
@@ -315,7 +316,7 @@ Every failure has one body shape, whichever internal exception caused it:
 | 503 | `model_unavailable` | request arrived while the service is not running |
 | 504 | `inference_timeout` | no answer within `api.request_timeout_seconds` |
 
-Domain errors are `ApiError` subclasses (`errors.py`); handlers translate them. The one catch-all handler is an app-boundary safety net that logs the traceback and returns a generic 500. Each response carries an `X-Request-ID` header: the client's own id if it is a short `[A-Za-z0-9._-]` string, otherwise a generated one. The same id is stored with the prediction.
+Domain errors are `ApiError` subclasses (`errors.py`); handlers translate them. The one catch-all handler is an app-boundary safety net that logs the traceback and returns a generic 500. Each response carries an `X-Request-ID` header: the client's own id if it is a short `[A-Za-z0-9._-]` string, otherwise a generated one. The same id is stored with the prediction. Expected conditions (bad input, overload, timeout) are logged as warnings; a 500 is logged as an error with its traceback, including the chained cause behind the generic client message.
 
 ### Unknown intents
 
@@ -345,7 +346,7 @@ Startup and cleanup live in FastAPI's lifespan. On start it opens the database, 
 
 ```bash
 docker compose run --rm train                    # produce an exported model (see Fine-tuning)
-MODEL_VERSION=1 docker compose up api            # etl must finish first; then http://localhost:8000/docs
+SERVING__MODEL_VERSION=1 docker compose up api   # etl must finish first; then http://localhost:8000/docs
 ```
 
 ## Dependencies
