@@ -174,3 +174,21 @@ def test_etl_val_fraction_must_be_strictly_between_0_and_1(
     monkeypatch.setenv("ETL__VAL_FRACTION", str(fraction))
     with pytest.raises(ConfigError, match=r"etl\.val_fraction"):
         get_settings()
+
+
+def test_empty_env_value_clears_the_sample_cap(monkeypatch: pytest.MonkeyPatch, config_dir: Path):
+    monkeypatch.setenv("TRAINING__MAX_SAMPLES_PER_SPLIT", "250")
+    get_settings.cache_clear()
+    assert get_settings().training.max_samples_per_split == 250
+
+    monkeypatch.setenv("TRAINING__MAX_SAMPLES_PER_SPLIT", "")
+    get_settings.cache_clear()
+    assert get_settings().training.max_samples_per_split is None
+
+
+def test_empty_env_value_for_a_required_field_still_fails(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path
+):
+    monkeypatch.setenv("API__PORT", "")
+    with pytest.raises(ConfigError, match=r"api\.port"):
+        get_settings()
