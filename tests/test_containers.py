@@ -3,6 +3,7 @@ that were found the hard way: the ordering proofs in the README are manual, thes
 cause of each one from being edited away unnoticed."""
 
 import re
+from fnmatch import fnmatch
 from pathlib import Path
 
 import pytest
@@ -134,5 +135,10 @@ def test_all_images_share_one_python_base_and_one_uv_version():
 
 
 def test_dockerignore_keeps_secrets_and_history_out_of_the_build_context():
-    entries = (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
-    assert {".env", ".git"} <= set(entries)
+    lines = (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    # fnmatch covers plain names and globs like ".env*"; negation ("!") lines are not modelled
+    patterns = [line.rstrip("/") for line in lines if line and line[0] not in "#!"]
+    for path in (".env", ".git"):
+        assert any(fnmatch(path, pattern) for pattern in patterns), (
+            f"{path} would be sent to Docker"
+        )
