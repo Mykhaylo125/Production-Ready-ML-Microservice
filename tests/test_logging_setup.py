@@ -45,6 +45,12 @@ def test_json_formatter_includes_the_request_id_and_extra_fields():
     assert (entry["request_id"], entry["status"], entry["path"]) == ("abc", 200, "/x")
 
 
+def test_an_extra_named_like_a_core_field_does_not_overwrite_it():
+    entry = json.loads(JsonFormatter().format(make_record(level="FORGED", logger="forged")))
+
+    assert (entry["level"], entry["logger"]) == ("WARNING", "app.module")
+
+
 def test_json_formatter_puts_the_traceback_in_one_field():
     try:
         raise ValueError("boom")

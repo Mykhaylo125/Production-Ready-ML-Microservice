@@ -30,6 +30,8 @@ def test_uvicorn_gets_host_port_grace_period_and_our_own_logging(
     assert config.timeout_graceful_shutdown == api.shutdown_timeout_seconds
     assert config.log_config is None  # uvicorn's default config would bypass the JSON formatter
     assert config.access_log is False  # the middleware writes the request line instead
+    assert server.drain_seconds == api.shutdown_drain_seconds
+    assert isinstance(server.app, FastAPI)
 
 
 def test_shutdown_marks_the_app_not_ready_and_waits_before_closing_the_socket(

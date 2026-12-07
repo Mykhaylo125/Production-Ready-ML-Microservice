@@ -36,6 +36,10 @@ def json_logs(restore_root_logger: None) -> LogReader:
     return read
 
 
+def request_lines(json_logs: LogReader) -> list[dict[str, Any]]:
+    return [r for r in json_logs() if r["logger"] == "ml_service.api.middleware"]
+
+
 def test_one_request_id_ties_the_request_inference_and_error_records_together(
     make_client, json_logs: LogReader, monkeypatch: pytest.MonkeyPatch
 ):
@@ -64,21 +68,25 @@ def test_the_request_line_has_method_path_status_and_duration(make_client, json_
 
     client.post(PREDICT, json={"text": "x"})
 
-    [line] = [r for r in json_logs() if r["logger"] == "ml_service.api.middleware"]
+    [line] = request_lines(json_logs)
     assert (line["method"], line["path"], line["status"]) == ("POST", PREDICT, 200)
     assert line["level"] == "INFO"
     assert line["duration_ms"] >= 0
 
 
+@pytest.mark.parametrize(
+    ("confidence", "intent", "unknown"), [(0.9, "alpha", False), (0.1, None, True)]
+)
 def test_the_inference_line_has_size_latency_and_outcome_but_not_the_text(
-    make_client, json_logs: LogReader
+    make_client, json_logs: LogReader, confidence: float, intent: str | None, unknown: bool
 ):
-    make_client(FakeClassifier(confidence=0.9)).post(PREDICT, json={"text": "hello there"})
+    make_client(FakeClassifier(confidence=confidence)).post(PREDICT, json={"text": "hello there"})
 
     [line] = [r for r in json_logs() if r["message"].startswith("Inference")]
-    assert (line["input_chars"], line["intent"], line["unknown"]) == (11, "alpha", False)
+    assert (line["input_chars"], line["intent"], line["unknown"]) == (11, intent, unknown)
     assert line["latency_ms"] >= 0
-    assert line["confidence"] == 0.9
+    assert line["confidence"] == confidence
+    assert "hello there" not in json.dumps(line)
 
 
 def test_an_unhandled_error_is_logged_with_traceback_and_request_id(
@@ -94,7 +102,7 @@ def test_an_unhandled_error_is_logged_with_traceback_and_request_id(
     assert error["message"] == "Unhandled error"
     assert "ZeroDivisionError: boom" in error["exception"]
     assert error["request_id"] == response.headers["X-Request-ID"]
-    [line] = [r for r in json_logs() if r["logger"] == "ml_service.api.middleware"]
+    [line] = request_lines(json_logs)
     assert line["status"] == 500
 
 
@@ -129,7 +137,7 @@ def test_probes_log_at_debug_only(make_client, json_logs: LogReader):
     client.get("/health")
     client.get("/ready")
 
-    probe_lines = [r for r in json_logs() if r["logger"] == "ml_service.api.middleware"]
+    probe_lines = request_lines(json_logs)
     assert [(r["path"], r["level"]) for r in probe_lines] == [
         ("/health", "DEBUG"),
         ("/ready", "DEBUG"),
@@ -215,3 +223,21 @@ def test_a_body_over_the_size_limit_is_refused_before_it_is_parsed(make_client):
     assert "limit of 100 bytes" in error["message"]
     assert response.headers["X-Request-ID"] == error["request_id"]
     assert fake.calls == calls_after_warmup
+
+
+def test_a_body_exactly_at_the_size_limit_is_accepted(make_client):
+    body = '{"text": "x"}'
+    client = make_client(API__MAX_BODY_BYTES=len(body))
+
+    response = client.post(PREDICT, content=body, headers={"content-type": "application/json"})
+
+    assert response.status_code == 200
+
+
+def test_a_malformed_content_length_does_not_trip_the_size_guard(make_client):
+    # the guard needs a number; anything else falls through to the text-length check
+    client = make_client(API__MAX_BODY_BYTES=5)
+
+    response = client.get("/health", headers={"content-length": "12abc"})
+
+    assert response.status_code == 200
