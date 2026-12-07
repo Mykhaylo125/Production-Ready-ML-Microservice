@@ -565,14 +565,14 @@ BEHAVIORAL_MODEL_VERSION=1 uv run pytest -m behavioral    # the same tests on an
 uv run pytest -m behavioral -o log_cli=true --log-cli-level=INFO    # also print every failure rate
 ```
 
-- A plain `uv run pytest` skips the behavioral tests. The `behavioral` marker and this default are set in `pyproject.toml`.
+- A plain `uv run pytest` skips the behavioral tests. The `behavioral` marker and this default are set in `pyproject.toml`. Naming the file (`pytest tests/test_behavioral.py`) is not enough: you still need `-m behavioral`, otherwise all its tests are deselected.
 - The behavioral tests use the version in `serving.model_version` (currently `2`) unless `BEHAVIORAL_MODEL_VERSION` says otherwise. They run on the CPU, so the numbers are the same on every machine.
 - They do not need Docker or a running service. Each test run starts the real FastAPI app inside the test process (`TestClient`), with the real model and a temporary SQLite file. Nothing is written to `data/app.db` or to the Docker volumes.
 - If `models/banking-intent-classifier/<version>/` does not exist, the behavioral tests are skipped with a message that names the missing folder. They never download anything.
 
 ### What the unit tests cover
 
-There are 231 unit tests. None of them loads real model weights or touches the network.
+There are more than 240 unit tests. None of them loads real model weights or touches the network.
 
 | Area | Test files | What is checked |
 |---|---|---|
@@ -584,6 +584,7 @@ There are 231 unit tests. None of them loads real model weights or touches the n
 | Logging | `test_logging_setup.py` | JSON format and request id in every line |
 | Training and promotion | `test_train_unit.py`, `test_train_end_to_end.py`, `test_train_promote.py` | Freezing strategies, class-weighted loss, metrics, MLflow runs, registry alias and model export, using a tiny model built inside the test |
 | Containers | `test_containers.py` | Dockerfile, Compose and `.dockerignore` rules |
+| Behavioral test helpers | `test_behavioral_helpers.py` | The typo and filler functions and the failure-budget check that the behavioral tests rely on (no model needed) |
 
 The model is replaced by a fake in the API tests (`FakeClassifier` in `tests/api_helpers.py`), so the tests check how the API behaves and not what the model knows. The fake can answer slowly or fail on demand, which is how the timeout and error paths are tested.
 
@@ -595,7 +596,7 @@ Accuracy is one number for the whole test set. It cannot tell you that the model
 - **INV (invariance test):** change the input in a way that keeps its meaning. The answer must stay the same.
 - **DIR (directional expectation test):** change the input in a way that must move the answer in a known direction.
 
-The tests live in `tests/test_behavioral.py`. The inputs are in `tests/behavioral_cases.py` and are written by hand, not taken from Banking77, so they cannot overlap with the training or test data. Every test sends its text to `POST /api/v1/predict` and checks the intent in the response. This is what a client would receive, including the `unknown` answer when the confidence is below `serving.min_confidence` (0.6). The tests do not repeat that rule: the API applies it.
+The tests live in `tests/test_behavioral.py`. The inputs are in `tests/behavioral_cases.py` and are written by hand, not taken from Banking77, so they cannot overlap with the training or test data. The helpers (failure counting, typo and filler functions) are in `tests/behavioral_helpers.py`. Every test sends its text to `POST /api/v1/predict` and checks the intent in the response. This is what a client would receive, including the `unknown` answer when the confidence is below `serving.min_confidence` (0.6). The tests do not repeat that rule: the API applies it.
 
 Each test has a **budget**: the share of cases that may fail. A budget of zero would make a test fail on one unlucky sentence, so each budget is the measured failure rate plus some room. Two tests describe weaknesses that exist today. They are marked `xfail(strict=True)`: the suite stays green now, and it turns red on the day a better model passes them, which is the signal to remove the mark and update the bug report below.
 
@@ -615,7 +616,8 @@ Notes on the choices:
 - **Casing is not tested.** The tokenizer lowercases everything, so the test would always pass.
 - **Typos have two tests** because the failures are of two very different kinds (see bug 2).
 - **The off-topic list is new.** The twelve sentences used for the threshold table in [Unknown intents](#unknown-intents) were not saved. This list is kept in the repository, and all twelve are rejected at 0.6 as well.
-- The INV tests start only from sentences the model already answers correctly. A wrong starting answer is a problem for the MFT, and counting it twice would hide which test found it.
+- The INV tests start only from sentences the model already answers correctly. A wrong starting answer is a problem for the MFT, and counting it twice would hide which test found it. The negation and entity tests also skip pairs that do not qualify (a wrong affirmative answer, or a base sentence that already gives the target intent).
+- A small test checks that every intent name used in the cases exists in the model, because a misspelt name would make cases fail or be skipped without notice.
 - The numbers above come from one run on the CPU with the exported models in `models/` (both trained on data version `7cc353ac1950`). They are repeatable because the perturbations use no random numbers.
 
 ### Bug report: what accuracy hid
