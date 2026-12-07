@@ -1,7 +1,7 @@
 """Application factory: lifespan (startup/shutdown), middleware, routes, error handlers."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from logging import getLogger
 from time import perf_counter
@@ -27,7 +27,7 @@ def create_app(classifier: Classifier | None = None) -> FastAPI:
     """Build the app; `classifier` replaces the real model (used by tests)."""
 
     @asynccontextmanager
-    async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None]:
         # the stack releases what was acquired so far, in reverse order, both after a failed
         # start and at shutdown
         async with AsyncExitStack() as cleanup:
