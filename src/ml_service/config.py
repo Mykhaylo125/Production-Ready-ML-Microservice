@@ -52,6 +52,11 @@ class ApiSettings(_Section):
     request_timeout_seconds: float = Field(gt=0)
     # uvicorn waits this long for in-flight requests after SIGTERM, then cancels them
     shutdown_timeout_seconds: int = Field(ge=1)
+    # after SIGTERM /ready answers 503 for this long while the socket stays open, so a load
+    # balancer can stop routing here before connections start being refused (0 = no drain)
+    shutdown_drain_seconds: int = Field(ge=0)
+    # requests whose Content-Length exceeds this are refused before the body is read
+    max_body_bytes: int = Field(ge=1)
 
 
 class ModelSettings(_Section):

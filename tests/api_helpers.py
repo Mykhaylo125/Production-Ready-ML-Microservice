@@ -7,6 +7,8 @@ from train_helpers import INTENT_NAMES
 from ml_service.api.classifier import RawPrediction
 from ml_service.manifest import Manifest
 
+PREDICT = "/api/v1/predict"
+
 
 def make_manifest(version: str = "2", intent_names: list[str] | None = None) -> Manifest:
     return Manifest(
@@ -36,8 +38,10 @@ class FakeClassifier:
         self._delay = delay
         self._error = error
         self.closed = False
+        self.calls = 0
 
     def predict(self, text: str) -> RawPrediction:
+        self.calls += 1
         time.sleep(self._delay)
         if self._error is not None:
             raise self._error

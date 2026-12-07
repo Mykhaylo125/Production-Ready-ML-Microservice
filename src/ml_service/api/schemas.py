@@ -1,6 +1,6 @@
 """Request and response models of the public API (also what the OpenAPI docs are built from)."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -27,6 +27,15 @@ class ModelInfo(ModelLineage):
 
     num_intents: int
     device: str
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"]
+
+
+class ReadyResponse(BaseModel):
+    status: Literal["ready"]
+    model_version: str
 
 
 class ErrorDetail(BaseModel):

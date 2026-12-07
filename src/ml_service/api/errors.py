@@ -31,9 +31,18 @@ class ApiError(Exception):
         self.message = message
 
 
-class InvalidInputError(ApiError):
-    status_code = HTTPStatus.UNPROCESSABLE_CONTENT
-    code = "invalid_input"
+class InputTooLargeError(ApiError):
+    """The text is longer than serving.max_text_chars; rejected before any inference."""
+
+    status_code = HTTPStatus.CONTENT_TOO_LARGE
+    code = "input_too_long"
+
+
+class RequestTooLargeError(ApiError):
+    """The request body is larger than api.max_body_bytes; rejected before it is read."""
+
+    status_code = HTTPStatus.CONTENT_TOO_LARGE
+    code = "request_too_large"
 
 
 class ModelUnavailableError(ApiError):
@@ -60,7 +69,7 @@ class StartupError(Exception):
     """The service cannot start: the model artifact or the database does not match the config."""
 
 
-def _error_response(
+def error_response(
     request: Request,
     status: HTTPStatus,
     code: str,
@@ -72,7 +81,7 @@ def _error_response(
         error=ErrorBody(code=code, message=message, request_id=request_id, details=details)
     )
     # the header is set here too: responses built by the outermost error middleware (the 500
-    # handler) never pass through the request-id middleware
+    # handler) and by the middleware itself never get the header from its post-processing
     return JSONResponse(
         jsonable_encoder(body),
         status_code=status,
@@ -81,14 +90,14 @@ def _error_response(
 
 
 async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
-    request_id = get_request_id(request)
+    # the request id is added to every record by the logging filter
     if exc.status_code == HTTPStatus.INTERNAL_SERVER_ERROR:
         # a server-side fault: keep the traceback, including the chained cause behind the message
-        logger.error("%s: %s request_id=%s", exc.code, exc.message, request_id, exc_info=exc)
+        logger.error("%s: %s", exc.code, exc.message, exc_info=exc)
     else:
         # expected conditions (bad input, overload, timeout): no traceback needed
-        logger.warning("%s: %s request_id=%s", exc.code, exc.message, request_id)
-    return _error_response(request, exc.status_code, exc.code, exc.message)
+        logger.warning("%s: %s", exc.code, exc.message)
+    return error_response(request, exc.status_code, exc.code, exc.message)
 
 
 async def _handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -96,7 +105,9 @@ async def _handle_validation_error(request: Request, exc: RequestValidationError
         ErrorDetail(field=".".join(str(part) for part in error["loc"]), message=error["msg"])
         for error in exc.errors()
     ]
-    return _error_response(
+    # the field names, never the submitted values: those can hold user text
+    logger.warning("validation_error: %s", [d.field for d in details])
+    return error_response(
         request,
         HTTPStatus.UNPROCESSABLE_CONTENT,
         "validation_error",
@@ -108,16 +119,15 @@ async def _handle_validation_error(request: Request, exc: RequestValidationError
 async def _handle_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
     # 404 for an unknown path, 405 for a wrong method, ...: same shape as our own errors
     status = HTTPStatus(exc.status_code)
-    return _error_response(
-        request, status, status.phrase.lower().replace(" ", "_"), str(exc.detail)
-    )
+    code = status.phrase.lower().replace(" ", "_")
+    logger.warning("%s: %s", code, exc.detail)
+    return error_response(request, status, code, str(exc.detail))
 
 
 async def _handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
     # last-resort safety net at the app boundary: log everything, tell the client nothing internal
-    request_id = get_request_id(request)
-    logger.error("Unhandled error request_id=%s", request_id, exc_info=exc)
-    return _error_response(
+    logger.error("Unhandled error", exc_info=exc)
+    return error_response(
         request, HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"
     )
 

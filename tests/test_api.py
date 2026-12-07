@@ -1,12 +1,11 @@
 import asyncio
 import threading
 import time
-from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
 import pytest
-from api_helpers import FakeClassifier
+from api_helpers import PREDICT, FakeClassifier
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import OperationalError
@@ -15,47 +14,8 @@ from train_helpers import INTENT_NAMES
 from ml_service.api.app import create_app
 from ml_service.api.errors import InferenceError, StartupError
 from ml_service.config import get_settings
-from ml_service.db.models import Intent, Prediction
+from ml_service.db.models import Prediction
 from ml_service.db.session import session_scope
-
-PREDICT = "/api/v1/predict"
-ClientFactory = Callable[..., TestClient]
-
-
-@pytest.fixture
-def running_clients() -> Iterator[ExitStack]:
-    """Owns the running clients: closing it triggers their shutdown (a repeat close is a no-op)."""
-    with ExitStack() as exit_stack:
-        yield exit_stack
-
-
-@pytest.fixture
-def make_client(
-    engine: Engine,
-    running_clients: ExitStack,
-    monkeypatch: pytest.MonkeyPatch,
-    restore_root_logger: None,
-) -> ClientFactory:
-    """Client for an app wired to a fake classifier and the migrated test database."""
-    with session_scope(engine) as session:
-        session.add_all(Intent(id=i, name=n) for i, n in enumerate(INTENT_NAMES))
-
-    def factory(
-        classifier: FakeClassifier | None = None,
-        *,
-        raise_server_exceptions: bool = True,
-        **env: object,
-    ) -> TestClient:
-        for key, value in env.items():
-            monkeypatch.setenv(key, str(value))
-        get_settings.cache_clear()
-        app = create_app(classifier or FakeClassifier())
-        client = TestClient(app, raise_server_exceptions=raise_server_exceptions)
-        return running_clients.enter_context(
-            client
-        )  # runs the lifespan (startup now, shutdown on close)
-
-    return factory
 
 
 def stored(engine: Engine) -> list[Prediction]:
@@ -118,13 +78,19 @@ def test_invalid_bodies_get_the_stable_validation_error(make_client, payload):
     assert error["details"][0]["field"].startswith("body")
 
 
-def test_text_over_the_configured_limit_is_a_domain_error(make_client):
-    client = make_client(SERVING__MAX_TEXT_CHARS=10)
+def test_text_over_the_configured_limit_is_rejected_before_inference(make_client):
+    fake = FakeClassifier()
+    client = make_client(fake, SERVING__MAX_TEXT_CHARS=10)
+    calls_after_warmup = fake.calls
 
     response = client.post(PREDICT, json={"text": "x" * 11})
 
-    assert response.status_code == 422
-    assert response.json()["error"]["code"] == "invalid_input"
+    error = response.json()["error"]
+    assert response.status_code == 413
+    assert error["code"] == "input_too_long"
+    assert "11 characters" in error["message"]
+    assert "input limit of 10" in error["message"]
+    assert fake.calls == calls_after_warmup  # the model never saw it
 
 
 def test_unknown_routes_and_methods_use_the_same_error_shape(make_client):
@@ -186,25 +152,18 @@ def test_model_info_exposes_the_lineage_without_the_label_list(make_client):
 
 
 def test_a_failing_audit_write_does_not_fail_the_prediction(
-    make_client, monkeypatch: pytest.MonkeyPatch, engine: Engine
+    make_client, monkeypatch: pytest.MonkeyPatch, engine: Engine, caplog: pytest.LogCaptureFixture
 ):
     def broken(*_: object, **__: object) -> None:
         raise OperationalError("insert", {}, Exception("database is locked"))
 
-    logged: list[str] = []
     monkeypatch.setattr("ml_service.api.routes.save_prediction", broken)
-    # the app reconfigures logging at startup (dropping caplog's handler), so spy on the call
-
-    def spy(msg: str, *_: object) -> None:
-        logged.append(msg)
-
-    monkeypatch.setattr("ml_service.api.routes.logger.exception", spy)
 
     response = make_client().post(PREDICT, json={"text": "x"})
 
     assert response.status_code == 200
     assert stored(engine) == []
-    assert logged == ["Could not store the prediction request_id=%s"]
+    assert "Could not store the prediction" in caplog.messages
 
 
 def test_a_model_failure_is_a_domain_error(make_client):

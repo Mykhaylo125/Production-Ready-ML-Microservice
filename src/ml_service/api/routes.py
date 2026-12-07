@@ -1,12 +1,13 @@
 """Versioned HTTP routes (/api/v1)."""
 
 from logging import getLogger
-from typing import Annotated, Any
+from time import perf_counter
+from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Request
 from sqlalchemy.exc import SQLAlchemyError
 
-from ml_service.api.errors import InvalidInputError, ModelUnavailableError
+from ml_service.api.errors import InputTooLargeError
 from ml_service.api.request_id import get_request_id
 from ml_service.api.schemas import (
     UNKNOWN_INTENT,
@@ -15,7 +16,7 @@ from ml_service.api.schemas import (
     PredictRequest,
     PredictResponse,
 )
-from ml_service.api.services import Services
+from ml_service.api.services import Services, ServicesDep
 from ml_service.db.repository import save_prediction
 from ml_service.db.session import session_scope
 
@@ -24,20 +25,11 @@ logger = getLogger(__name__)
 router = APIRouter(prefix="/api/v1")
 
 _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
+    413: {"model": ErrorResponse, "description": "Text or request body over the input limit"},
     422: {"model": ErrorResponse, "description": "Invalid input"},
     503: {"model": ErrorResponse, "description": "Model unavailable or service overloaded"},
     504: {"model": ErrorResponse, "description": "Inference timed out"},
 }
-
-
-def _get_services(request: Request) -> Services:
-    services = getattr(request.app.state, "services", None)
-    if services is None:
-        raise ModelUnavailableError("The service is starting up or shutting down")
-    return services
-
-
-ServicesDep = Annotated[Services, Depends(_get_services)]
 
 
 @router.post("/predict", response_model=PredictResponse, responses=_ERROR_RESPONSES)
@@ -45,14 +37,35 @@ async def predict(
     body: PredictRequest, request: Request, background: BackgroundTasks, services: ServicesDep
 ) -> PredictResponse:
     serving = services.settings.serving
-    if len(body.text) > serving.max_text_chars:
-        raise InvalidInputError(f"The text is longer than {serving.max_text_chars} characters")
+    input_chars = len(body.text)
+    if input_chars > serving.max_text_chars:
+        raise InputTooLargeError(
+            f"Request rejected: the text has {input_chars} characters, which exceeds the "
+            f"configured input limit of {serving.max_text_chars}"
+        )
 
+    started = perf_counter()
     result = await services.runner.predict(body.text)
+    latency_ms = round((perf_counter() - started) * 1000, 1)
 
     is_unknown = result.confidence < serving.min_confidence
     request_id = get_request_id(request)
     model_version = services.classifier.manifest.version
+    # sizes and outcome only: the text itself is user data and is never logged
+    logger.info(
+        "Inference: %d chars, %.1f ms, %s (%.2f)",
+        input_chars,
+        latency_ms,
+        "unknown" if is_unknown else result.intent,
+        result.confidence,
+        extra={
+            "input_chars": input_chars,
+            "latency_ms": latency_ms,
+            "intent": None if is_unknown else result.intent,
+            "confidence": round(result.confidence, 4),
+            "unknown": is_unknown,
+        },
+    )
     # after the response is sent, so the client does not wait for the database
     background.add_task(
         _store_prediction,
@@ -103,4 +116,4 @@ def _store_prediction(
             )
     except SQLAlchemyError:
         # the client already has its answer; a failed audit row must not turn into an error
-        logger.exception("Could not store the prediction request_id=%s", request_id)
+        logger.exception("Could not store the prediction")
