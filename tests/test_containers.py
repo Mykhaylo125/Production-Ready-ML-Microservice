@@ -11,10 +11,10 @@ import yaml
 
 from ml_service.config import PROJECT_ROOT, get_settings
 
-COMPOSE = yaml.safe_load((PROJECT_ROOT / "compose.yaml").read_text(encoding="utf-8"))
+COMPOSE = yaml.safe_load((PROJECT_ROOT / "docker-compose.yaml").read_text(encoding="utf-8"))
 SERVICES: dict[str, dict] = COMPOSE["services"]
-DOCKERFILES = sorted(PROJECT_ROOT.glob("Dockerfile.*"))
-DOCKERFILE_IDS = [path.name for path in DOCKERFILES]
+DOCKERFILES = sorted(PROJECT_ROOT.glob("docker/Dockerfile.*"))
+DOCKERFILE_IDS = [path.relative_to(PROJECT_ROOT).as_posix() for path in DOCKERFILES]
 
 
 def _lines(dockerfile: Path) -> list[str]:
@@ -30,9 +30,9 @@ def test_every_dockerfile_belongs_to_exactly_one_service_image():
     used = sorted(
         service["build"]["dockerfile"] for service in SERVICES.values() if "build" in service
     )
-    # api and api-full share one image definition, so Dockerfile.serve is listed twice
+    # api and api-full share one image definition, so docker/Dockerfile.serve is listed twice
     assert sorted(set(used)) == DOCKERFILE_IDS
-    assert used.count("Dockerfile.serve") == 2
+    assert used.count("docker/Dockerfile.serve") == 2
 
 
 def test_train_waits_for_etl_to_exit_and_for_mlflow_to_be_healthy():
@@ -92,7 +92,7 @@ def test_serving_mounts_the_model_store_read_only(name: str):
 def test_stop_grace_period_covers_the_shutdown_budget(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    # otherwise Docker SIGKILLs the process while it drains (see the comment in compose.yaml)
+    # otherwise Docker SIGKILLs the process while it drains (see the comment in docker-compose.yaml)
     monkeypatch.chdir(tmp_path)  # never read a developer's real .env
     monkeypatch.delenv("CONFIG_DIR", raising=False)
     monkeypatch.setenv("APP_ENV", "prod")
