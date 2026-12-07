@@ -4,7 +4,7 @@ A small NLP classification model taken from raw data to a reproducible, tested, 
 
 Planned pipeline: ETL -> SQLite (SQLAlchemy + Alembic) -> fine-tuning tracked in MLflow -> FastAPI serving, orchestrated with Docker Compose.
 
-> Status: project skeleton only. The sections below are filled in as each stage lands.
+> Status: work in progress. Done: data layer, ETL, fine-tuning, serving, observability, containerization. Still to come: the test suite write-up (behavioral tests) and the final documentation pass.
 
 ## Prerequisites
 
@@ -40,7 +40,7 @@ alembic.ini       Alembic settings (the database URL comes from the app config, 
 tests/            test suite
 .pre-commit-config.yaml  commit-time checks (gitleaks, ruff, pyright)
 .github/pull_request_template.md  PR description structure
-Dockerfile.mlflow / .train / .api, compose.yaml   MLflow tracking server, the training job, the API
+Dockerfile.mlflow / .etl / .train / .serve, compose.yaml   one image per concern + the Compose orchestration (see Containerization)
 pyproject.toml    project metadata, dependencies, tooling config
 uv.lock           pinned, cross-platform dependency resolution (commit it)
 .env.example      documented environment variables (the real .env is never committed)
@@ -252,7 +252,7 @@ docker compose run --rm train       # ETL (must exit 0) -> MLflow healthy -> tra
 TRAIN_MAX_SAMPLES= TRAIN_EPOCHS=4 docker compose run --rm train   # all rows, 4 epochs
 ```
 
-`train` depends on `etl` (`service_completed_successfully`) and on `mlflow` (`service_healthy`), so `docker compose run --rm train` starts whatever is missing, in order. The `etl` service applies the migrations and loads the data into the `app-data` volume (idempotent, so re-running it is a no-op); `train` reads that volume and writes the export to `model-store`. The `api` service is described under [Model serving](#model-serving); Compose profiles and the proofs that the ordering holds come with the containerization stage.
+`train` depends on `etl` (`service_completed_successfully`) and on `mlflow` (`service_healthy`), so `docker compose run --rm train` starts whatever is missing, in order. The `etl` service applies the migrations and loads the data into the `app-data` volume (idempotent, so re-running it is a no-op); `train` reads that volume and writes the export to `model-store`. Profiles, the three workflows and the proofs that the ordering holds are in [Containerization](#containerization).
 
 ## Model serving
 
@@ -401,12 +401,145 @@ Hook check (2026-12-07): a staged file containing a random, GitHub-token-shaped 
 
 ### Docker
 
-`Dockerfile.api` is a multi-stage uv build (only the `serve` dependency group: no MLflow) with CPU-only PyTorch and a non-root user (uid 10001, like the ETL and train images, so it can write to the shared `app-data` volume).
+`Dockerfile.serve` is a multi-stage uv build (only the `serve` dependency group: no MLflow) with CPU-only PyTorch and a non-root user (uid 10001, like the ETL and train images, so it can write to the shared `app-data` volume). How it is started, alone or after training, is described in [Containerization](#containerization).
+
+## Containerization
+
+One image per concern, because each has its own dependencies and lifecycle:
+
+| Image (Dockerfile) | Compose service | Kind | Installs (uv group) | Lifecycle |
+|---|---|---|---|---|
+| `Dockerfile.mlflow` | `mlflow` | long-running service, UI on `:5000` | `mlflow` | runs until stopped; healthcheck on `/health` |
+| `Dockerfile.etl` | `etl` | batch job | base dependencies only (no torch, no MLflow) | migrates, loads the data, exits 0 |
+| `Dockerfile.train` | `train` | batch job | `train` (CPU-only torch, `mlflow-skinny`) | fine-tunes, promotes, exits 0 |
+| `Dockerfile.serve` | `api` / `api-full` (same definition, see Ordering) | long-running service, `:8000` | `serve` (CPU-only torch, FastAPI; no MLflow) | runs until stopped; healthcheck on `/ready` |
+
+Every image is a multi-stage uv build (a builder stage installs the locked dependencies, the slim `python:3.14-slim` runtime stage only gets the finished virtualenv), runs as a non-root user (uid 10001) and copies `pyproject.toml` + `uv.lock` and installs the dependencies *before* copying `src/`, so a code change does not reinstall them. `.dockerignore` keeps `.git`, `.env`, `tests/`, local data and models out of the build context. MLflow is built from `python:3.14-slim` with the locked `mlflow` group instead of the official image, so it is installed the same way, from the same lockfile, as everything else.
+
+### Workflows
+
+Compose profiles (unrelated to the `APP_ENV` application profiles) decide which services take part: `full` = `mlflow`, `etl`, `train`, `api-full` (raw data to a running API); `pipeline` = `mlflow`, `etl`, `train` (produces the model); `serve` = `api` (consumes an existing one).
 
 ```bash
-docker compose run --rm train                    # produce an exported model (see Fine-tuning)
-SERVING__MODEL_VERSION=1 docker compose up api   # etl must finish first; then http://localhost:8000/docs
+# 1. Full run, raw data -> running API (first run on empty volumes: ETL, train on the small CPU sample, serve)
+SERVING__MODEL_VERSION=1 docker compose --profile full up -d --build --wait
+
+# 2. Retraining only: etl (exit 0) + mlflow (healthy) come up first, then train; no API involved
+docker compose run --rm train
+
+# 3. Serving only, from an existing model: never starts etl, train or mlflow
+docker compose up -d api
+
+# stop everything (services behind a profile are only stopped when the profile is selected)
+docker compose --profile '*' down
 ```
+
+Validate the file before relying on it: `docker compose --profile '*' config -q` (silent when valid; the plain `docker compose config -q` renders an empty project, because every service sits behind a profile). The `api` and `api-full` services publish the same port, so run one or the other.
+
+**Ordering** (encoded in `compose.yaml`, two different mechanisms on purpose):
+
+```text
+etl   --(service_completed_successfully)--> train --(service_completed_successfully)--> api-full
+mlflow --(service_healthy)----------------> train
+```
+
+- A batch job is waited for with `service_completed_successfully` (it must *exit 0*; "started" or "healthy" would be meaningless for a container that is supposed to exit). A long-running service is waited for with `service_healthy`, which only works because `mlflow` defines a `healthcheck`.
+- **Two API services, one definition.** "Serving waits for training" must hold in the full run, but serving alone must not wait for (or start) anything, and a single service cannot be both. Compose starts the dependencies of any service you target, even from a profile that is off, so a hard `depends_on: train` on a shared `api` would make `docker compose up api` rerun ETL and training. `required: false` does not solve it either: it makes the dependency optional, and an optional dependency that *fails* is tolerated, so the API started right after a failed training run (observed, see the proofs). The shared settings therefore live once in an `x-api` block; `api` (profile `serve`) adds nothing, `api-full` (profile `full`) adds the hard dependency on `train`.
+
+**Model version.** The API serves the exact version pinned in `configs/default.yaml` (`serving.model_version: "2"`, the champion of the recorded experiments), never "latest". On empty volumes the first training run exports version `1`, so the full-run command overrides the pin with `SERVING__MODEL_VERSION=1`. On a store that already has versions, use the number `train` logs at the end (`models/banking-intent-classifier/<n>/`). A wrong or missing version makes the API exit at startup with a message naming it, instead of serving some other model.
+
+**Serving-only prerequisites.** Serving does not rerun ETL or training, so the volumes must already be populated: `model-store` with the pinned version, and `app-data` with the migrated database (the API cross-checks the `intents` table against the model manifest). Both are named volumes that survive `docker compose down`; `down -v` deletes them.
+
+**Volumes.** `app-data` (SQLite, written by ETL, predictions written by the API), `model-store` (exported model: written by `train`, mounted read-only into `api`), `mlflow-data` (MLflow backend store and artifacts), `hf-cache` (dataset and base-model downloads).
+
+### Ordering proofs
+
+Each rule was broken on purpose and the result observed (2026-12-07, Docker Compose 5.8). Everything ran in a throwaway project (`-p ml-service-proof`, its own containers and volumes), with a small override piped to `-f -` so no file changes. `ports: !reset []` lets it coexist with a running stack. Remove the project with `docker compose -p ml-service-proof down -v`.
+
+**1. ETL fails, so training never starts.** A dataset revision that does not exist makes `etl` exit 1:
+
+```bash
+cat <<'EOF' | docker compose -p ml-service-proof -f compose.yaml -f - --profile pipeline up train; echo "up exit code: $?"
+services:
+  mlflow: {ports: !reset []}
+  etl:
+    environment: {ETL__DATASET_REVISION: "0000000000000000000000000000000000000000"}
+EOF
+```
+
+Result: `etl` `Exited (1)`; `up` exit code 1 with `service "etl" didn't complete successfully: exit 1`; `train` stayed `Created` (`StartedAt` 0001-01-01, empty log). MLflow had started in parallel and was healthy; Compose logged `mlflow ... Skipped: ... interrupted by the unmet condition ... of service "etl"`, i.e. it stops waiting as soon as one dependency can never be met.
+
+**2. Training waits until MLflow is healthy, not merely started.** MLflow is delayed by 30 s. An overridden `entrypoint` also clears the image's `CMD`, so the real command has to be repeated (without it the container exits 0 after the sleep):
+
+```bash
+cat <<'EOF' | TRAIN_MAX_SAMPLES=256 TRAIN_EPOCHS=1 docker compose -p ml-service-proof -f compose.yaml -f - --profile pipeline up train
+services:
+  mlflow:
+    ports: !reset []
+    entrypoint: ["sh", "-c", "sleep 30; exec \"$@\"", "--"]
+    command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000",
+              "--backend-store-uri", "sqlite:////mlflow/db/mlflow.db",
+              "--serve-artifacts", "--artifacts-destination", "/mlflow/artifacts",
+              "--allowed-hosts", "localhost:5000,127.0.0.1:5000,mlflow:5000"]
+EOF
+docker events --since 15m --until "$(date +%s)" --filter event=start --filter event=die --filter event=health_status \
+  --format '{{.TimeNano}} {{.Actor.Attributes.name}} {{.Action}}' | sort
+```
+
+Result (event log, UTC):
+
+```text
+13:10:34.660  mlflow  start
+13:10:34.707  etl     start
+13:10:36.302  etl     die exit=0
+13:11:10.457  mlflow  health_status: healthy      # 36 s after start
+13:11:10.795  train   start                       # 0.34 s after healthy
+13:12:15.410  train   die exit=0
+```
+
+`etl` was done after 2 s, yet `train` only started once MLflow was healthy. The run then trained and exported version 1 for real (256 rows, 1 epoch).
+
+**3a. Full run: serving never starts after a failed training.** `train` is replaced by a command that fails after 20 s:
+
+```bash
+OVR='services:
+  mlflow: {ports: !reset []}
+  api-full: {ports: !reset []}
+  train:
+    command: ["sh", "-c", "echo simulated training failure; sleep 20; exit 1"]'
+docker compose -p ml-service-proof -f compose.yaml -f - --profile full up -d api-full <<<"$OVR"
+```
+
+Result: `train` `Exited (1)`; `up` exit code 1 with `api-full not started: condition "service_completed_successfully" of service "train" not met`; `api-full` stayed `Created` (`StartedAt` 0001-01-01) while `train` ran and after it failed.
+
+**Finding while doing this.** The first design gave one `api` service `depends_on: train` with `required: false` (so that serving alone would skip it). Proof 3a showed that Compose then logs `Skipped: optional dependency "train" didn't complete successfully: exit 1` and starts the API anyway. The API only stopped because the pinned version happened to be missing from the volume; with the right version present it would have served a stale model after a failed retraining. That is why there are two services sharing one `x-api` definition (see Ordering).
+
+**3b. Full run, success: serving starts after training has finished.** Same override with `train` replaced by `sleep 15; echo train finished`, and `SERVING__MODEL_VERSION=1`:
+
+```bash
+SERVING__MODEL_VERSION=1 docker compose -p ml-service-proof -f compose.yaml -f - --profile full up -d --wait api-full <<<"$OVR"
+```
+
+Result: `up` exit code 0 (`--wait` accepts the exited-0 batch jobs); event order `mlflow healthy` -> `train start` -> `train die exit=0` (...36.887) -> `api-full start` (...37.387, 0.5 s later) -> `api-full Healthy`.
+
+**4a. Serving alone, model missing.** The proof volume only holds version 1 and the default pin is `"2"`:
+
+```bash
+docker compose -p ml-service-proof down      # volumes are kept
+docker compose -p ml-service-proof -f compose.yaml -f - --profile serve up -d --wait api <<<'services: {api: {ports: !reset []}}'
+```
+
+Result: `up` exit code 1, `api` `Exited (3)`, the only container of the project (no etl, train or mlflow), and the log ends with `StartupError: No exported model at /models/banking-intent-classifier/2 (missing manifest.json): run promote first` and `Application startup failed. Exiting.`
+
+**4b. Serving alone, model present.** Same command with `SERVING__MODEL_VERSION=1`.
+
+Result: `up` exit code 0, `api` `Up (healthy)` as the only container, 0 log lines mentioning ETL, Alembic or training, `/ready` -> `{"status":"ready","model_version":"1"}`.
+
+**Image checks.**
+
+- Non-root: `docker run --rm --entrypoint id ml-service-<name>` reports `uid=10001` for `mlflow`, `etl`, `train` and `api`.
+- Slim runtime: `command -v uv gcc cc make git pip` finds nothing inside any of the four images (the builder stage is not shipped). Sizes: `etl` 910 MB, `mlflow` 1.34 GB, `api` 2.22 GB, `train` 2.46 GB (torch dominates the last two).
+- Cache layering: after appending a comment to a file under `src/`, rebuilding `Dockerfile.serve` reused the dependency layer (`uv sync --locked ... --no-install-project`, `CACHED`) and re-ran only the steps from `COPY src` onward.
 
 ## Dependencies
 
