@@ -1,0 +1,33 @@
+#Serving image: loads one pinned, exported model version and answers over HTTP.
+#No MLflow, no training code path: the model arrives through the read-only /models volume.
+
+FROM python:3.14-slim AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.12.10 /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+WORKDIR /app
+#third-party dependencies first (the expensive layer, rebuilt only when the lockfile changes)
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-default-groups --group serve --no-install-project
+#then our code; --no-editable puts a real copy of the package into the venv
+COPY README.md LICENSE ./
+COPY src ./src
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-default-groups --group serve --no-editable
+
+FROM python:3.14-slim AS runtime
+#uid 10001 like the ETL/train images: the app-data volume was created by them and the API
+#writes predictions into it, so the file ownership has to match
+RUN useradd --system --uid 10001 --create-home api \
+    && mkdir -p /data /models \
+    && chown api /data /models
+COPY --from=builder /app/.venv /app/.venv
+COPY configs /app/configs
+#absolute paths: the config's relative defaults are anchored to the source tree, not the container
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 \
+    CONFIG_DIR=/app/configs APP_ENV=prod \
+    DATABASE__PATH=/data/app.db SERVING__MODEL_ROOT=/models
+USER api
+WORKDIR /app
+EXPOSE 8000
+CMD ["python", "-m", "ml_service.api"]

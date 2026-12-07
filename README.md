@@ -33,13 +33,14 @@ Copy `.env.example` to `.env` and fill in values when configuration lands (stage
 src/ml_service/   application code (src layout: imports always hit the installed package)
   config.py       typed settings    db/    ORM models, sessions, queries    etl/   extract, transform, load
   train/          fine-tuning: data, model, trainer, MLflow tracking, promote
+  api/            FastAPI service: app factory, routes, schemas, errors, classifier, inference runner
 configs/          YAML runtime configuration (default + per-profile overrides)
 migrations/       Alembic migrations: the only place the database schema is defined
 alembic.ini       Alembic settings (the database URL comes from the app config, not from here)
 tests/            test suite
 .pre-commit-config.yaml  commit-time checks (ruff, pyright)
 .github/pull_request_template.md  PR description structure
-Dockerfile.mlflow / Dockerfile.train, compose.yaml   MLflow tracking server and the training job
+Dockerfile.mlflow / .train / .api, compose.yaml   MLflow tracking server, the training job, the API
 pyproject.toml    project metadata, dependencies, tooling config
 uv.lock           pinned, cross-platform dependency resolution (commit it)
 .env.example      documented environment variables (the real .env is never committed)
@@ -73,7 +74,7 @@ commit again. Do not bypass with `--no-verify`; the hook is a local safety net, 
 All settings are loaded once by `ml_service.config.get_settings()` (typed with pydantic-settings); nothing else reads the environment.
 
 ```text
-configs/default.yaml   shared, non-secret settings (api, model, logging, database, mlflow, etl, training)
+configs/default.yaml   shared, non-secret settings (api, model, serving, logging, database, mlflow, etl, training)
 configs/dev.yaml       overrides for the dev profile (e.g. DEBUG logging)
 configs/prod.yaml      overrides for the prod profile (e.g. JSON logs, listen on 0.0.0.0)
 .env                   local, never committed: APP_ENV and (later) secrets; see .env.example
@@ -251,7 +252,102 @@ docker compose run --rm train       # ETL (must exit 0) -> MLflow healthy -> tra
 TRAIN_MAX_SAMPLES= TRAIN_EPOCHS=4 docker compose run --rm train   # all rows, 4 epochs
 ```
 
-`train` depends on `etl` (`service_completed_successfully`) and on `mlflow` (`service_healthy`), so `docker compose run --rm train` starts whatever is missing, in order. The `etl` service applies the migrations and loads the data into the `app-data` volume (idempotent, so re-running it is a no-op); `train` reads that volume and writes the export to `model-store`. The serving service, profiles and the proofs that the ordering holds come with the containerization stage.
+`train` depends on `etl` (`service_completed_successfully`) and on `mlflow` (`service_healthy`), so `docker compose run --rm train` starts whatever is missing, in order. The `etl` service applies the migrations and loads the data into the `app-data` volume (idempotent, so re-running it is a no-op); `train` reads that volume and writes the export to `model-store`. The `api` service is described under [Model serving](#model-serving); Compose profiles and the proofs that the ordering holds come with the containerization stage.
+
+## Model serving
+
+FastAPI service under `src/ml_service/api/`, started with `python -m ml_service.api` (host, port and grace period come from the config). OpenAPI docs: `http://localhost:8000/docs`.
+
+```bash
+uv run python -m ml_service.api       # needs data/app.db (alembic upgrade head + ETL) and the exported model
+curl -s localhost:8000/api/v1/predict -H 'content-type: application/json' \
+     -d '{"text": "my card has not arrived yet"}'
+# {"intent":"card_arrival","confidence":0.90,"model_version":"2","request_id":"..."}
+curl -s localhost:8000/api/v1/model   # lineage of the loaded artifact
+```
+
+| Route | Purpose |
+| --- | --- |
+| `POST /api/v1/predict` | `{"text": ...}` -> `{intent, confidence, model_version, request_id}` |
+| `GET /api/v1/model` | version, run id, data version, base model + revision, validation/test metrics, device |
+
+### Which model is served
+
+The configuration names one exact artifact: `serving.model_root` (default `models/`) plus `serving.model_version` (an explicit number, never "latest"), resolved to `<model_root>/<mlflow.registered_model_name>/<version>/`, the directory `promote` exported. The service reads nothing from MLflow and does not need the training container.
+
+- **Delivery mechanism:** the `model-store` named volume. The train service writes to it; the `api` service mounts it **read-only** at `/models`. Outside Compose it is just the `models/` directory.
+- **It is the fine-tuned model, not the base one.** Startup refuses to run unless the directory's `manifest.json` has the pinned version, and the model's head has exactly the manifest's intents with matching `id2label` (the pretrained base checkpoint has no 77-way head). It also checks the database's `intents` table against the manifest, so ids mean the same thing in the model and the data layer. `GET /api/v1/model` and the startup log return the lineage that proves it: registered version, MLflow run id, data version hash, base model revision, validation and test macro-F1.
+- **One schema for both sides:** `ml_service/manifest.py` defines the manifest (and `MANIFEST_NAME`) once; `promote` builds its manifest from it and the API validates against it, so the two cannot drift apart. Extra keys in a manifest are tolerated.
+- **No prompt template:** this is a classifier, not an LLM, so there is nothing to version-control beyond the model and tokenizer files.
+- Compose: the pin lives in `configs/default.yaml` (`"2"`, the champion of the recorded experiments). A model trained inside Compose on the small CPU sample is version 1 in a fresh registry, so run it with `SERVING__MODEL_VERSION=1 docker compose up api`.
+
+### Concurrency and timeouts
+
+Model inference is synchronous, CPU/GPU-bound work, so it must not run on the event loop. Alternatives considered:
+
+| Option | Why not |
+| --- | --- |
+| model call inside an `async def` handler | freezes every other request while it runs |
+| plain `def` handler | runs in Starlette's shared ~40-thread pool: many parallel forward passes fight over the same cores, and nothing bounds the wait |
+| process pool | one model copy per worker plus serialization, no gain for a 67M-parameter model |
+
+Chosen: one dedicated worker thread (`InferenceRunner`, `inference.py`). Torch releases the GIL, so the loop keeps serving other requests, and forward passes run one at a time. Requests queue for the worker up to `serving.max_pending_requests`; beyond that they fail at once with a 503 instead of building an unbounded queue. Each prediction is awaited with `api.request_timeout_seconds` (default 5 s, queue wait included); on expiry the client gets a 504. A warm single prediction takes about 8 ms on the M-series GPU, so 5 s is generous but not infinite.
+
+Known limitation: asyncio can stop waiting for a thread but cannot kill it, so a timed-out forward pass still finishes in the background. The single worker and the cap on pending work bound how much of it can pile up, and the cap counts work until it really ends, not until the caller gave up.
+
+Prediction logging (`predictions` table) is also synchronous SQLite, so it runs as a background task after the response, off the loop. A failed write is logged and never turns a successful prediction into an error.
+
+### Errors
+
+Every failure has one body shape, whichever internal exception caused it:
+
+```json
+{"error": {"code": "inference_timeout", "message": "...", "request_id": "...", "details": null}}
+```
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 422 | `validation_error` | body is not valid (`details` lists the fields) |
+| 422 | `invalid_input` | text longer than `serving.max_text_chars` |
+| 404 / 405 | `not_found` / `method_not_allowed` | unknown route or method |
+| 500 | `inference_failed` | the model raised on this input |
+| 500 | `internal_error` | anything unexpected; details are logged, never returned |
+| 503 | `service_overloaded` | pending cap reached |
+| 503 | `model_unavailable` | request arrived while the service is not running |
+| 504 | `inference_timeout` | no answer within `api.request_timeout_seconds` |
+
+Domain errors are `ApiError` subclasses (`errors.py`); handlers translate them. The one catch-all handler is an app-boundary safety net that logs the traceback and returns a generic 500. Each response carries an `X-Request-ID` header: the client's own id if it is a short `[A-Za-z0-9._-]` string, otherwise a generated one. The same id is stored with the prediction. Expected conditions (bad input, overload, timeout) are logged as warnings; a 500 is logged as an error with its traceback, including the chained cause behind the generic client message.
+
+### Unknown intents
+
+The classifier is closed-set (77 intents), so out-of-domain text still gets some intent. When the top softmax probability is below `serving.min_confidence` (0.6) the API answers `unknown` and stores the prediction without an intent. The value was chosen from the validation split (1,999 rows, accuracy 0.903) of the served model:
+
+| threshold | predictions kept | accuracy of kept | correct predictions rejected | 12 hand-written off-topic sentences rejected |
+| --- | --- | --- | --- | --- |
+| 0.4 | 96.6 % | 0.923 | 1.2 % | 75 % |
+| 0.5 | 93.0 % | 0.945 | 2.8 % | 83 % |
+| **0.6** | **89.9 %** | **0.956** | **4.9 %** | **100 %** |
+| 0.7 | 85.1 % | 0.967 | 8.9 % | 100 % |
+| 0.8 | 77.5 % | 0.981 | 15.9 % | 100 % |
+
+0.6 is the first value that rejects every off-topic sentence while losing under 5 % of correct predictions; 0.7 doubles that loss for no gain on this set. The off-topic set is only a sanity check (twelve sentences), not a benchmark, and softmax confidence is uncalibrated, so treat the threshold as a heuristic.
+
+### Stored predictions and privacy
+
+Each served prediction is stored (request id, intent, confidence, model version, time). Raw user text can be sensitive, so only the first `serving.stored_text_max_chars` (200) characters are kept; set it to 0 to store none.
+
+### Lifespan and graceful shutdown
+
+Startup and cleanup live in FastAPI's lifespan. On start it opens the database, loads and warms up the model and checks that both agree; any failure aborts startup with a message (and releases what was already opened). On SIGTERM uvicorn stops accepting connections and waits up to `api.shutdown_timeout_seconds` (10 s, the same setting as `--timeout-graceful-shutdown`) for in-flight requests, which is far more than the few milliseconds a prediction takes; then the lifespan stops the inference worker, disposes the database engine and releases the model (and the GPU cache). In Compose `stop_grace_period` is 15 s, deliberately longer than the 10 s, otherwise Docker would SIGKILL the process while it drains.
+
+### Docker
+
+`Dockerfile.api` is a multi-stage uv build (only the `serve` dependency group: no MLflow) with CPU-only PyTorch and a non-root user (uid 10001, like the ETL and train images, so it can write to the shared `app-data` volume).
+
+```bash
+docker compose run --rm train                    # produce an exported model (see Fine-tuning)
+SERVING__MODEL_VERSION=1 docker compose up api   # etl must finish first; then http://localhost:8000/docs
+```
 
 ## Dependencies
 

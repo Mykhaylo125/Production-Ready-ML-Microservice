@@ -3,10 +3,21 @@
 api:
   host: 127.0.0.1
   port: 8000
+  request_timeout_seconds: 5 #queue wait + inference; a single prediction takes tens of milliseconds
+  shutdown_timeout_seconds: 10 #grace period for in-flight requests after SIGTERM
 
 model:
   name: distilbert/distilbert-base-uncased
   revision: 12040accade4e8a0f71eabdb258fecc2e7e948be #pinned HF commit SHA
+
+serving:
+  model_root: models #where promote exported the model (relative to the project root)
+  model_version: "2" #exact exported version to serve (the champion of the recorded experiments)
+  device: auto #auto = Apple GPU (mps) when available, else cpu
+  min_confidence: 0.6 #below this the answer is "unknown"; chosen from validation data (see README)
+  max_pending_requests: 32 #beyond this the API answers 503 instead of queueing without bound
+  max_text_chars: 1000
+  stored_text_max_chars: 200 #predictions keeps a truncated copy of the input text
 
 logging:
   level: INFO

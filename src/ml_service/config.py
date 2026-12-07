@@ -48,12 +48,34 @@ class _Section(BaseModel):
 class ApiSettings(_Section):
     host: str
     port: int = Field(ge=1, le=65535)
+    # budget for one /predict call, queue wait included; past it the client gets a 504
+    request_timeout_seconds: float = Field(gt=0)
+    # uvicorn waits this long for in-flight requests after SIGTERM, then cancels them
+    shutdown_timeout_seconds: int = Field(ge=1)
 
 
 class ModelSettings(_Section):
     # Hugging Face id of the base model, pinned by commit SHA like the dataset
     name: str
     revision: str = Field(min_length=7)
+
+
+DevicePreference = Literal["auto", "cpu", "mps"]
+
+
+class ServingSettings(_Section):
+    # exported models live in <model_root>/<mlflow.registered_model_name>/<model_version>/
+    model_root: Path
+    # an exact version, never "latest": what the service answers with must be reproducible
+    model_version: str = Field(min_length=1)
+    device: DevicePreference
+    # softmax confidence below this is answered as "unknown" (the model is closed-set)
+    min_confidence: float = Field(ge=0, le=1)
+    # requests allowed to wait for the single inference worker; more are rejected with a 503
+    max_pending_requests: int = Field(ge=1)
+    max_text_chars: int = Field(ge=1)
+    # raw user text is a privacy concern: the predictions table keeps only this many characters
+    stored_text_max_chars: int = Field(ge=0)
 
 
 class LoggingSettings(_Section):
@@ -136,6 +158,7 @@ class Settings(BaseSettings):
     app_env: AppEnv = DEFAULT_APP_ENV
     api: ApiSettings
     model: ModelSettings
+    serving: ServingSettings
     logging: LoggingSettings
     database: DatabaseSettings
     mlflow: MlflowSettings
@@ -206,7 +229,7 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 
 # YAML path settings that are anchored to the project root: (section, key)
-_PATH_KEYS = (("database", "path"), ("training", "export_dir"))
+_PATH_KEYS = (("database", "path"), ("training", "export_dir"), ("serving", "model_root"))
 
 
 def _anchor_paths(data: dict[str, Any]) -> dict[str, Any]:

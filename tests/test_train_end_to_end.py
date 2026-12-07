@@ -19,10 +19,11 @@ from transformers import (
 )
 
 from ml_service.config import get_settings
+from ml_service.manifest import MANIFEST_NAME, Manifest
 from ml_service.train import __main__ as train_main
 from ml_service.train import experiments
 from ml_service.train.errors import TrainingError
-from ml_service.train.promote import MANIFEST_NAME, promote
+from ml_service.train.promote import promote
 from ml_service.train.tracking import BEST_METRIC, MlflowMetricsCallback
 
 DATA_VERSION = "f" * 64
@@ -121,6 +122,7 @@ def test_promote_registers_the_best_run_and_exports_a_loadable_model(
     assert manifest["data_version"] == DATA_VERSION
     assert manifest["intent_names"] == INTENT_NAMES
     assert "alias" not in manifest  # a snapshot must not claim a state that changes later
+    Manifest.model_validate(manifest)  # what promote writes is exactly what the API accepts
     reloaded = DistilBertForSequenceClassification.from_pretrained(exported)
     assert reloaded.config.num_labels == len(INTENT_NAMES)  # pyright: ignore[reportAttributeAccessIssue]
 

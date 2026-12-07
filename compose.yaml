@@ -1,4 +1,4 @@
-#ETL -> train stack. The serving service, profiles and the ordering proofs are added with the
+#ETL -> train stack plus the API. Profiles and the ordering proofs are added with the
 #containerization stage.
 name: ml-service
 
@@ -54,6 +54,29 @@ services:
       - app-data:/data #SQLite data layer written by ETL
       - model-store:/models #exported model: what serving mounts
       - hf-cache:/hf-cache #base model download, reused between runs
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: ml-service-api
+    depends_on:
+      etl:
+        condition: service_completed_successfully #the intents table must exist
+    #the exported model must already be in model-store (run the train service first); a missing
+    #version makes the API exit at startup with a clear message instead of serving the wrong model
+    environment:
+      - APP_ENV=prod
+      #no value = taken from the host environment only if set, so the pin stays in configs/default.yaml;
+      #override for a differently trained store: SERVING__MODEL_VERSION=1 docker compose up api
+      - SERVING__MODEL_VERSION
+    ports:
+      - "8000:8000" #http://localhost:8000/docs
+    volumes:
+      - app-data:/data #predictions are written here
+      - model-store:/models:ro #read-only: serving never modifies the artifact
+    #must exceed api.shutdown_timeout_seconds (10), or Docker SIGKILLs the process mid-drain
+    stop_grace_period: 15s
 
 volumes:
   mlflow-data:
