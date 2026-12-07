@@ -69,7 +69,7 @@ class StartupError(Exception):
     """The service cannot start: the model artifact or the database does not match the config."""
 
 
-def error_response(
+def _error_response(
     request: Request,
     status: HTTPStatus,
     code: str,
@@ -81,7 +81,7 @@ def error_response(
         error=ErrorBody(code=code, message=message, request_id=request_id, details=details)
     )
     # the header is set here too: responses built by the outermost error middleware (the 500
-    # handler) and by the middleware itself never get the header from its post-processing
+    # handler) or by our middleware itself skip the header step of the middleware
     return JSONResponse(
         jsonable_encoder(body),
         status_code=status,
@@ -89,7 +89,8 @@ def error_response(
     )
 
 
-async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
+async def handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
+    """Log an ApiError and turn it into the stable response (also used by the middleware)."""
     # the request id is added to every record by the logging filter
     if exc.status_code == HTTPStatus.INTERNAL_SERVER_ERROR:
         # a server-side fault: keep the traceback, including the chained cause behind the message
@@ -97,7 +98,7 @@ async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
     else:
         # expected conditions (bad input, overload, timeout): no traceback needed
         logger.warning("%s: %s", exc.code, exc.message)
-    return error_response(request, exc.status_code, exc.code, exc.message)
+    return _error_response(request, exc.status_code, exc.code, exc.message)
 
 
 async def _handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -107,7 +108,7 @@ async def _handle_validation_error(request: Request, exc: RequestValidationError
     ]
     # the field names, never the submitted values: those can hold user text
     logger.warning("validation_error: %s", [d.field for d in details])
-    return error_response(
+    return _error_response(
         request,
         HTTPStatus.UNPROCESSABLE_CONTENT,
         "validation_error",
@@ -121,19 +122,19 @@ async def _handle_http_error(request: Request, exc: StarletteHTTPException) -> J
     status = HTTPStatus(exc.status_code)
     code = status.phrase.lower().replace(" ", "_")
     logger.warning("%s: %s", code, exc.detail)
-    return error_response(request, status, code, str(exc.detail))
+    return _error_response(request, status, code, str(exc.detail))
 
 
 async def _handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
     # last-resort safety net at the app boundary: log everything, tell the client nothing internal
     logger.error("Unhandled error", exc_info=exc)
-    return error_response(
+    return _error_response(
         request, HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"
     )
 
 
 def register_error_handlers(app: FastAPI) -> None:
-    app.add_exception_handler(ApiError, _handle_api_error)  # pyright: ignore[reportArgumentType]
+    app.add_exception_handler(ApiError, handle_api_error)  # pyright: ignore[reportArgumentType]
     app.add_exception_handler(RequestValidationError, _handle_validation_error)  # pyright: ignore[reportArgumentType]
     app.add_exception_handler(StarletteHTTPException, _handle_http_error)  # pyright: ignore[reportArgumentType]
     app.add_exception_handler(Exception, _handle_unexpected_error)

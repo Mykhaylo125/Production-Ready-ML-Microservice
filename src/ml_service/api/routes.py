@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, BackgroundTasks, Request
 from sqlalchemy.exc import SQLAlchemyError
 
+from ml_service.api.classifier import RawPrediction
 from ml_service.api.errors import InputTooLargeError
 from ml_service.api.request_id import get_request_id
 from ml_service.api.schemas import (
@@ -51,21 +52,7 @@ async def predict(
     is_unknown = result.confidence < serving.min_confidence
     request_id = get_request_id(request)
     model_version = services.classifier.manifest.version
-    # sizes and outcome only: the text itself is user data and is never logged
-    logger.info(
-        "Inference: %d chars, %.1f ms, %s (%.2f)",
-        input_chars,
-        latency_ms,
-        "unknown" if is_unknown else result.intent,
-        result.confidence,
-        extra={
-            "input_chars": input_chars,
-            "latency_ms": latency_ms,
-            "intent": None if is_unknown else result.intent,
-            "confidence": round(result.confidence, 4),
-            "unknown": is_unknown,
-        },
-    )
+    _log_inference(input_chars, latency_ms, result, is_unknown)
     # after the response is sent, so the client does not wait for the database
     background.add_task(
         _store_prediction,
@@ -91,6 +78,27 @@ async def model_info(services: ServicesDep) -> ModelInfo:
         **manifest.model_dump(exclude={"intent_names"}),
         num_intents=len(manifest.intent_names),
         device=services.classifier.device,
+    )
+
+
+def _log_inference(
+    input_chars: int, latency_ms: float, result: RawPrediction, is_unknown: bool
+) -> None:
+    """Sizes and outcome only: the text itself is user data and is never logged."""
+    intent = None if is_unknown else result.intent
+    logger.info(
+        "Inference: %d chars, %.1f ms, %s (%.2f)",
+        input_chars,
+        latency_ms,
+        intent or UNKNOWN_INTENT,
+        result.confidence,
+        extra={
+            "input_chars": input_chars,
+            "latency_ms": latency_ms,
+            "intent": intent,
+            "confidence": round(result.confidence, 4),
+            "unknown": is_unknown,
+        },
     )
 
 

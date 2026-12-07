@@ -30,13 +30,13 @@ class DrainingServer(uvicorn.Server):
 
     def __init__(self, config: uvicorn.Config, app: FastAPI, drain_seconds: int) -> None:
         super().__init__(config)
-        self._app = app
-        self._drain_seconds = drain_seconds
+        self.app = app
+        self.drain_seconds = drain_seconds
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        self._app.state.shutting_down = True
-        logger.info("Draining: /ready now answers 503, %d s before closing", self._drain_seconds)
-        await asyncio.sleep(self._drain_seconds)
+        self.app.state.shutting_down = True
+        logger.info("Draining: /ready now answers 503, %d s before closing", self.drain_seconds)
+        await asyncio.sleep(self.drain_seconds)
         await super().shutdown(sockets)
 
 

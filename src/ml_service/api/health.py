@@ -12,23 +12,25 @@ from ml_service.api.errors import ModelUnavailableError
 from ml_service.api.schemas import ErrorResponse, HealthResponse, ReadyResponse
 from ml_service.api.services import get_services
 
-PROBE_PATHS = frozenset({"/health", "/ready"})  # logged at DEBUG: probes poll every few seconds
+HEALTH_PATH = "/health"
+READY_PATH = "/ready"
+PROBE_PATHS = frozenset({HEALTH_PATH, READY_PATH})  # logged at DEBUG: polled every few seconds
 
 router = APIRouter()
 
 
-@router.get("/health", response_model=HealthResponse)
+@router.get(HEALTH_PATH, response_model=HealthResponse)
 async def health() -> HealthResponse:
     return HealthResponse(status="ok")
 
 
 @router.get(
-    "/ready",
+    READY_PATH,
     response_model=ReadyResponse,
     responses={503: {"model": ErrorResponse, "description": "Not ready for inference"}},
 )
 async def ready(request: Request) -> ReadyResponse:
-    if getattr(request.app.state, "shutting_down", False):
+    if request.app.state.shutting_down:
         raise ModelUnavailableError("The service is shutting down")
     services = get_services(request)  # raises while the model is not loaded
     return ReadyResponse(status="ready", model_version=services.classifier.manifest.version)

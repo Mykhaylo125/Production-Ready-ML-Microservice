@@ -10,12 +10,11 @@ from fastapi import FastAPI
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
+from ml_service.api import health, routes
 from ml_service.api.classifier import Classifier, IntentClassifier
 from ml_service.api.errors import StartupError, register_error_handlers
-from ml_service.api.health import router as health_router
 from ml_service.api.inference import InferenceRunner
 from ml_service.api.middleware import request_middleware
-from ml_service.api.routes import router
 from ml_service.api.services import Services
 from ml_service.config import Settings, get_settings
 from ml_service.db.repository import load_intent_names
@@ -52,8 +51,8 @@ def create_app(classifier: Classifier | None = None) -> FastAPI:
     app.state.shutting_down = False  # read by /ready
     app.middleware("http")(request_middleware)
     register_error_handlers(app)
-    app.include_router(health_router)
-    app.include_router(router)
+    app.include_router(health.router)
+    app.include_router(routes.router)
     return app
 
 

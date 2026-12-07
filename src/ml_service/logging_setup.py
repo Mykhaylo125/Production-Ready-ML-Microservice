@@ -49,7 +49,9 @@ class JsonFormatter(logging.Formatter):
         request_id = getattr(record, "request_id", NO_REQUEST_ID)
         if request_id != NO_REQUEST_ID:
             entry["request_id"] = request_id
-        entry.update((k, v) for k, v in vars(record).items() if k not in _STANDARD_ATTRS)
+        for key, value in vars(record).items():
+            if key not in _STANDARD_ATTRS:
+                entry.setdefault(key, value)  # an extra named like a core field never wins
         if record.exc_info:
             entry["exception"] = self.formatException(record.exc_info)
         # default=str: a stray non-serializable extra must never make logging itself raise
