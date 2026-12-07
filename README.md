@@ -246,7 +246,7 @@ The model is named by a pinned `pip_requirements` list because MLflow's own infe
 `Dockerfile.mlflow` (tracking server) and `Dockerfile.train` (the job) are multi-stage uv builds with a non-root user and the dependency layer before the code. The train image uses CPU-only PyTorch (a `[tool.uv.sources]` rule applies to Linux only; macOS resolves from PyPI) and runs `python -m ml_service.train all`. Docker on macOS cannot use the Apple GPU, so container runs are CPU and use a small sample by default (`TRAIN_MAX_SAMPLES=1000`, `TRAIN_EPOCHS=2`; `TRAIN_MAX_SAMPLES=` set empty trains on all rows, the same as `TRAINING__MAX_SAMPLES_PER_SPLIT=` outside Compose); a native run on MPS is faster against the same MLflow container. Measured on a 15-CPU Docker VM, full fine-tuning ran at about 42 training samples/s (head-only about 78), i.e. roughly 3 minutes per epoch on the full train split.
 
 ```bash
-docker compose config -q            # validate the Compose file
+docker compose --profile '*' config -q   # validate the Compose file (every service sits behind a profile)
 docker compose up -d mlflow         # tracking server (healthcheck on /health)
 docker compose run --rm train       # ETL (must exit 0) -> MLflow healthy -> train + promote
 TRAIN_MAX_SAMPLES= TRAIN_EPOCHS=4 docker compose run --rm train   # all rows, 4 epochs
