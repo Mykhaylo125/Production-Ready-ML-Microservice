@@ -130,6 +130,33 @@ docker compose -p ml-service-proof -f docker-compose.yaml -f - run --rm train <<
 
 Result: `etl` started and exited 0, `mlflow` became healthy, and only then did `train` run (exit code 0). The same holds for `docker compose up -d api` (profile `serve`).
 
+**6. A full run from empty volumes, after the Dockerfiles moved to `docker/` (2026-12-07).** A throwaway project (`-p ml-service-fullproof`, so its own four volumes) with the host ports remapped to run next to a live stack:
+
+```bash
+SERVING__MODEL_VERSION=1 docker compose -p ml-service-fullproof -f docker-compose.yaml -f - --profile full up -d --build --wait <<'EOF'
+services:
+  mlflow: {ports: !override ["15000:5000"]}
+  api-full: {ports: !override ["18000:8000"]}
+EOF
+```
+
+Result: `up` exit code 0, 5 min 22 s in total (about 80 s of cached image builds, then the run).
+
+```text
+16:49:56  etl      "ETL done in 3.90s: version=7cc353ac1950... rows=13071 action=loaded"   (exit 0)
+16:50:06  train    first log line, after mlflow was healthy
+16:53:56  train    exit 0   (4 experiments of 26-59 s, then promote: registered v1, alias champion)
+16:53:56  api-full start    (same second)
+16:54:01  api-full healthy
+```
+
+- The data version hash is `7cc353ac1950`, the same as in the original run, so the hash reproduces from empty volumes.
+- MLflow holds 4 finished runs, each tagged with that hash. `/ready` answers `{"status":"ready","model_version":"1"}`.
+- With the default sample (1000 rows per split, 2 epochs) the model is nearly untrained: best validation macro-F1 0.137, and test sentences get `unknown` at about 0.02 confidence. The proof is about the pipeline and its ordering, not model quality (see the README quick start).
+- MLflow only accepts the Host headers in `--allowed-hosts` (`localhost:5000`, `127.0.0.1:5000`, `mlflow:5000`). A remapped host port such as 15000 is rejected, so the check used `curl -H 'Host: localhost:5000' localhost:15000/...`. If you remap the MLflow port permanently, add the new `host:port` to the list in `docker/Dockerfile.mlflow`.
+
+Remove the project with `docker compose -p ml-service-fullproof down -v`.
+
 **Image checks** (re-run after moving the Dockerfiles to `docker/`):
 
 - Non-root: `docker run --rm --entrypoint id ml-service-<name>` reports `uid=10001` for `mlflow`, `etl`, `train` and `api`.
