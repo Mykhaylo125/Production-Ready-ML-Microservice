@@ -18,17 +18,20 @@ SERVING__MODEL_VERSION=1 docker compose --profile full up -d --build --wait
 Compose builds the four images, loads the data (ETL), fine-tunes a model (MLflow tracks it), and starts the API after training has finished. Then check it:
 
 ```bash
+curl -s localhost:8000/ready          # {"status":"ready","model_version":"1"}
 curl -s localhost:8000/api/v1/predict -H 'content-type: application/json' \
      -d '{"text": "my card has not arrived yet"}'
-# {"intent":"card_arrival","confidence":0.90,"model_version":"1","request_id":"..."}
+# {"intent":"unknown","confidence":0.018,"model_version":"1","request_id":"..."}
 ```
+
+The `unknown` is expected for the default run: see "The default model is nearly untrained" below.
 
 Open <http://localhost:8000/docs> for the API docs and <http://localhost:5000> for the MLflow UI. Stop everything with `docker compose --profile '*' down` (add `-v` to also delete the data).
 
 **Read this before you start:**
 
 - **Model version.** A fresh Compose run exports model version `1`, but `configs/default.yaml` pins `"2"` (the champion of the recorded experiments). That is why the command sets `SERVING__MODEL_VERSION=1`. Without it the API stops at startup and names the missing version.
-- **Training is small on purpose.** Docker on macOS cannot use the Apple GPU, so the container trains on CPU with 1000 rows per split and 2 epochs. The model is weaker than the recorded one. For all rows and 4 epochs: `TRAIN_MAX_SAMPLES= TRAIN_EPOCHS=4` (about 35 minutes for all four experiments).
+- **The default model is nearly untrained.** Docker on macOS cannot use the Apple GPU, so the container trains on CPU with 1000 rows per split and 2 epochs, which is about 13 examples per intent. In a check run the best validation macro-F1 was 0.14 (the recorded model: 0.90) and every test sentence got `unknown` at about 0.02 confidence (chance is 1/77, about 0.013). The default run proves that the pipeline works, not that the model is good. For a model that answers properly, train on all rows: `TRAIN_MAX_SAMPLES= TRAIN_EPOCHS=4 SERVING__MODEL_VERSION=1 docker compose --profile full up -d --build --wait` (about 35 minutes for the four experiments).
 - **First run is slow.** It builds four images (PyTorch is large) and downloads about 260 MB (dataset and base model, cached in the `hf-cache` volume).
 - **Port 8000 must be free.** If a serve-only API is still running from `docker compose up -d api`, the full run fails with "port is already allocated". Stop it first with `docker compose --profile '*' down`.
 - **Serving without training:** `docker compose up -d api` needs the `model-store` and `app-data` volumes to be filled already (see [Workflows](docs/containerization.md#workflows)).
@@ -112,6 +115,8 @@ Exit code 0 means success for ETL and training; a failure is logged with its tra
 
 Base URL `http://localhost:8000`. Interactive docs at `/docs`. Every response carries an `X-Request-ID` header.
 
+The example outputs below come from the recorded model (version 2). A model from the default Compose run is nearly untrained and answers `unknown` (see [Quick start](#quick-start)).
+
 **Predict a message**
 
 ```bash
@@ -185,7 +190,7 @@ curl -s localhost:8000/api/v1/predict -H 'content-type: application/json' -d "{\
 - **Model quality is not the goal.** Every recorded run was still improving at epoch 4 and used one seed, so differences below about one point are noise.
 - **Model passes are serialized.** HTTP handling is async and concurrent, but the forward passes share one worker thread and run one at a time. Throughput is bounded by single-pass latency (about 8 ms on the Apple GPU). To scale out, run more API replicas, which then need a different database for `predictions`. A prediction that timed out still finishes in the background; the pending cap bounds how many can pile up.
 - **SQLite has one writer at a time.** Fine for this load; a second API replica writing predictions would need another database.
-- **Containers run on CPU.** Docker on macOS has no MPS access, so training in Compose is slow and uses a small sample by default.
+- **Containers run on CPU.** Docker on macOS has no MPS access, so training in Compose is slow. The default small sample gives a nearly untrained model (see Quick start); a useful one needs all rows (about 35 minutes).
 - **Stored text.** Predictions keep the first 200 characters of the input (`serving.stored_text_max_chars`; 0 stores none). User text is never logged.
 - **No authentication or rate limiting.** Put a gateway in front of it. A chunked upload without `Content-Length` skips the body-size check (the text limit still applies after parsing), so the gateway should cap request size too.
 
@@ -276,7 +281,7 @@ FastAPI under `/api/v1`, started with `python -m ml_service.api`.
 - **User text is never logged.** A test checks every log record at DEBUG.
 - **`/health`** (alive) and **`/ready`** (model loaded, not shutting down) reflect real state.
 - **Input limits** are enforced before inference: 1000 characters of text (413 `input_too_long`) and 16 KB request body (413 `request_too_large`).
-- **Secrets:** Gitleaks runs as a pre-commit hook; the full history scan (2026-12-07, 52 commits) found nothing and must be re-run before the final PR. Scan command, record and hook check: [docs/observability.md](docs/observability.md#logging-health-checks-and-input-limits).
+- **Secrets:** Gitleaks runs as a pre-commit hook; the full history scan (2026-12-07, 76 commits, all branches) found nothing. Scan command, record and hook check: [docs/observability.md](docs/observability.md#logging-health-checks-and-input-limits).
 
 ## Containerization
 
@@ -290,7 +295,7 @@ mlflow --(service_healthy)-----------------> train
 - A batch job is waited for until it **exits 0**; a long-running service is waited for until it is **healthy** (which needs a `healthcheck` on the awaited service).
 - There are two API services sharing one definition: `api-full` waits for `train`, `api` (serve-only) waits for nothing. One service cannot be both, and `required: false` would let the API start after a failed training run.
 - Validate the file with `docker compose --profile '*' config -q` (silent when valid).
-- All ordering rules were proven by breaking them on purpose (ETL fails, MLflow starts late, training fails, model missing). Commands and results: [docs/containerization.md](docs/containerization.md#ordering-proofs).
+- All ordering rules were proven by breaking them on purpose (ETL fails, MLflow starts late, training fails, model missing) and by a full run from empty volumes. Commands and results: [docs/containerization.md](docs/containerization.md#ordering-proofs).
 
 ## Testing
 
@@ -322,7 +327,7 @@ The served model scores **91.5 % accuracy and 0.915 macro-F1** on the Banking77 
 | [docs/fine-tuning.md](docs/fine-tuning.md) | training method, experiments, what MLflow records, registry rules, model export |
 | [docs/serving.md](docs/serving.md) | served model, concurrency choice, errors, unknown threshold, shutdown |
 | [docs/observability.md](docs/observability.md) | log format, request ids, probes, input limits, secret scanning |
-| [docs/containerization.md](docs/containerization.md) | images, workflows, ordering rules, six ordering proofs, image checks |
+| [docs/containerization.md](docs/containerization.md) | images, workflows, ordering rules, the ordering proofs, image checks |
 | [docs/testing.md](docs/testing.md) | unit test coverage, behavioral test table and budgets |
 | [docs/bug-report.md](docs/bug-report.md) | the four findings in full |
 

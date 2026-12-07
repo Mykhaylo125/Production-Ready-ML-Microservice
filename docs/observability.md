@@ -50,6 +50,6 @@ Two limits of what a probe can see, because of how uvicorn works:
 docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact
 ```
 
-Scan record (2026-12-07, Gitleaks v8.30.1, default rules, all branches): **52 commits scanned, about 850 KB, no leaks.** `git log --all -- .env` is empty, so `.env` was never committed. Re-run the scan before the final `dev` -> `main` PR.
+Scan record (2026-12-07, Gitleaks v8.30.1, default rules, all branches): **76 commits scanned (`dev` after PR #12), about 1.03 MB, no leaks.** `git log --all -- .env` is empty, so `.env` was never committed. Re-run the scan before each release.
 
 Hook check (2026-12-07): a staged file with a random, GitHub-token-shaped string made `pre-commit run gitleaks` fail with exit code 1 (`RuleID: github-pat`, file and line shown, secret redacted). To repeat it: `echo 'GITHUB_TOKEN=ghp_<36 random letters and digits>' > scratch_secret.txt && git add scratch_secret.txt && uv run pre-commit run gitleaks`, then `git reset -q scratch_secret.txt && rm scratch_secret.txt`.
