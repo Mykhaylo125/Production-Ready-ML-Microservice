@@ -434,6 +434,8 @@ docker compose up -d api
 docker compose --profile '*' down
 ```
 
+No `--profile` flag is needed for commands 2 and 3: naming a service on the command line activates its profiles and starts its dependencies (see proof 5). Only a bare `docker compose up` needs profiles, because without them nothing is selected.
+
 Validate the file before relying on it: `docker compose --profile '*' config -q` (silent when valid; the plain `docker compose config -q` renders an empty project, because every service sits behind a profile). The `api` and `api-full` services publish the same port, so run one or the other.
 
 **Ordering** (encoded in `compose.yaml`, two different mechanisms on purpose):
@@ -534,6 +536,14 @@ Result: `up` exit code 1, `api` `Exited (3)`, the only container of the project 
 **4b. Serving alone, model present.** Same command with `SERVING__MODEL_VERSION=1`.
 
 Result: `up` exit code 0, `api` `Up (healthy)` as the only container, 0 log lines mentioning ETL, Alembic or training, `/ready` -> `{"status":"ready","model_version":"1"}`.
+
+**5. The retraining command needs no profile flag.** `train` is behind the `pipeline` and `full` profiles, yet the documented command passes no `--profile`. Checked in an isolated project with `train` replaced by an `echo`:
+
+```bash
+docker compose -p ml-service-proof -f compose.yaml -f - run --rm train <<<'services: {mlflow: {ports: !reset []}, train: {command: ["sh", "-c", "echo TRAIN-RAN-AFTER-DEPENDENCIES"]}}'
+```
+
+Result: `etl` started and exited 0, `mlflow` became healthy, and only then did `train` run (exit code 0). The same holds for `docker compose up -d api` (profile `serve`).
 
 **Image checks.**
 
