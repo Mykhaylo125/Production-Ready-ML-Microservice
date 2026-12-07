@@ -8,7 +8,6 @@ from contextlib import ExitStack
 from typing import Any
 
 import pytest
-from api_helpers import PREDICT, FakeClassifier
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 from sqlalchemy.exc import OperationalError
@@ -17,6 +16,7 @@ from ml_service.api import app as app_module
 from ml_service.api.app import create_app
 from ml_service.config import LoggingSettings
 from ml_service.logging_setup import configure_logging
+from tests.helpers.api import PREDICT, FakeClassifier
 
 LogReader = Callable[[], list[dict[str, Any]]]
 

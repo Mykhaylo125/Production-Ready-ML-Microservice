@@ -9,7 +9,6 @@ import mlflow.transformers as mlflow_transformers
 import pytest
 from mlflow import MlflowClient
 from sqlalchemy import Engine
-from train_helpers import INTENT_NAMES, seed_dataset, tiny_model, tiny_tokenizer
 from transformers import (
     AutoTokenizer,
     DistilBertForSequenceClassification,
@@ -25,6 +24,7 @@ from ml_service.train import experiments
 from ml_service.train.errors import TrainingError
 from ml_service.train.promote import promote
 from ml_service.train.tracking import BEST_METRIC, MlflowMetricsCallback
+from tests.helpers.train import INTENT_NAMES, seed_dataset, tiny_model, tiny_tokenizer
 
 DATA_VERSION = "f" * 64
 # the tests own their experiments: editing configs/default.yaml must never break them

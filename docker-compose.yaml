@@ -17,7 +17,7 @@ name: ml-service
 x-api: &api
   build:
     context: .
-    dockerfile: Dockerfile.serve
+    dockerfile: docker/Dockerfile.serve
   image: ml-service-api
   environment:
     - APP_ENV=prod
@@ -46,7 +46,7 @@ services:
     profiles: [pipeline, full]
     build:
       context: .
-      dockerfile: Dockerfile.mlflow
+      dockerfile: docker/Dockerfile.mlflow
     image: ml-service-mlflow
     ports:
       - "5000:5000" #MLflow UI and API on the host: http://localhost:5000
@@ -65,7 +65,7 @@ services:
     profiles: [pipeline, full]
     build:
       context: .
-      dockerfile: Dockerfile.etl
+      dockerfile: docker/Dockerfile.etl
     image: ml-service-etl
     environment:
       APP_ENV: prod
@@ -78,7 +78,7 @@ services:
     profiles: [pipeline, full]
     build:
       context: .
-      dockerfile: Dockerfile.train
+      dockerfile: docker/Dockerfile.train
     image: ml-service-train
     depends_on:
       etl:

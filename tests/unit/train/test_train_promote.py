@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 from mlflow import MlflowClient
 from mlflow.entities import Run
-from train_helpers import tiny_model, tiny_tokenizer
 
 from ml_service.config import get_settings
 from ml_service.manifest import MANIFEST_NAME
@@ -19,6 +18,7 @@ from ml_service.train.promote import (
     _val_macro_f1,
 )
 from ml_service.train.tracking import BEST_METRIC, MODEL_URI_TAG
+from tests.helpers.train import tiny_model, tiny_tokenizer
 
 DATA_VERSION = "a" * 64
 

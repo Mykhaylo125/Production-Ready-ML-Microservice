@@ -5,17 +5,17 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
 import pytest
-from api_helpers import PREDICT, FakeClassifier
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import OperationalError
-from train_helpers import INTENT_NAMES
 
 from ml_service.api.app import create_app
 from ml_service.api.errors import InferenceError, StartupError
 from ml_service.config import get_settings
 from ml_service.db.models import Prediction
 from ml_service.db.session import session_scope
+from tests.helpers.api import PREDICT, FakeClassifier
+from tests.helpers.train import INTENT_NAMES
 
 
 def stored(engine: Engine) -> list[Prediction]:
