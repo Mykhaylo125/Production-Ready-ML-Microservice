@@ -1,9 +1,49 @@
-#ETL -> train stack plus the API. Profiles and the ordering proofs are added with the
-#containerization stage.
+#Three workflows, chosen with Compose profiles (not to be confused with the APP_ENV profiles):
+#  full:     mlflow + etl + train + api-full, raw data -> running API
+#  pipeline: mlflow + etl + train, produces the model (retraining, no API)
+#  serve:    api only, from an existing model; never starts etl, train or mlflow
+#Full run:   SERVING__MODEL_VERSION=1 docker compose --profile full up -d --build --wait
+#Retrain:    docker compose run --rm train
+#Serve only: docker compose up -d api
+#Stop all:   docker compose --profile '*' down
+#Ordering: etl (exit 0) + mlflow (healthy) -> train (exit 0) -> api-full.
+#Why two API services: "api waits for train" must hold in the full run but not in serve-only, and
+#one service cannot be both. required: false does not help (a failed optional dependency is
+#tolerated: the API would start after a failed training run), and a hard depends_on would make
+#"docker compose up api" pull in etl and train. So the shared definition lives in x-api and only
+#api-full carries the dependency. They publish the same port: never run both.
 name: ml-service
+
+x-api: &api
+  build:
+    context: .
+    dockerfile: Dockerfile.serve
+  image: ml-service-api
+  environment:
+    - APP_ENV=prod
+    #no value = taken from the host environment only if set, so the pin stays in configs/default.yaml;
+    #override for a differently trained store: SERVING__MODEL_VERSION=1 docker compose up api
+    - SERVING__MODEL_VERSION
+  healthcheck:
+    #/ready, not /health: "healthy" means the model is loaded and the service takes traffic
+    #(python, not curl: the slim image has no curl)
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=2)"]
+    interval: 10s
+    timeout: 3s
+    retries: 3
+    start_period: 30s #model load and warm-up
+  ports:
+    - "8000:8000" #http://localhost:8000/docs
+  volumes:
+    - app-data:/data #predictions are written here
+    - model-store:/models:ro #read-only: serving never modifies the artifact
+  #must exceed api.shutdown_drain_seconds (2) + api.shutdown_timeout_seconds (10), or Docker
+  #SIGKILLs the process mid-drain
+  stop_grace_period: 15s
 
 services:
   mlflow:
+    profiles: [pipeline, full]
     build:
       context: .
       dockerfile: Dockerfile.mlflow
@@ -22,6 +62,7 @@ services:
     restart: unless-stopped
 
   etl:
+    profiles: [pipeline, full]
     build:
       context: .
       dockerfile: Dockerfile.etl
@@ -34,6 +75,7 @@ services:
     #one-shot batch job: no restart policy, it exits when done
 
   train:
+    profiles: [pipeline, full]
     build:
       context: .
       dockerfile: Dockerfile.train
@@ -55,37 +97,19 @@ services:
       - model-store:/models #exported model: what serving mounts
       - hf-cache:/hf-cache #base model download, reused between runs
 
+  #serve-only: needs a populated app-data volume (migrated DB with the intents table) and the
+  #pinned version in model-store; a missing version makes the API exit at startup with a message
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile.api
-    image: ml-service-api
+    <<: *api
+    profiles: [serve]
+
+  #full run: the same service, started only after training exited 0
+  api-full:
+    <<: *api
+    profiles: [full]
     depends_on:
-      etl:
-        condition: service_completed_successfully #the intents table must exist
-    #the exported model must already be in model-store (run the train service first); a missing
-    #version makes the API exit at startup with a clear message instead of serving the wrong model
-    environment:
-      - APP_ENV=prod
-      #no value = taken from the host environment only if set, so the pin stays in configs/default.yaml;
-      #override for a differently trained store: SERVING__MODEL_VERSION=1 docker compose up api
-      - SERVING__MODEL_VERSION
-    healthcheck:
-      #/ready, not /health: "healthy" means the model is loaded and the service takes traffic
-      #(python, not curl: the slim image has no curl)
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=2)"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 30s #model load and warm-up
-    ports:
-      - "8000:8000" #http://localhost:8000/docs
-    volumes:
-      - app-data:/data #predictions are written here
-      - model-store:/models:ro #read-only: serving never modifies the artifact
-    #must exceed api.shutdown_drain_seconds (2) + api.shutdown_timeout_seconds (10), or Docker
-    #SIGKILLs the process mid-drain
-    stop_grace_period: 15s
+      train:
+        condition: service_completed_successfully #serving loads what training exported
 
 volumes:
   mlflow-data:
