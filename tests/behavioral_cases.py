@@ -58,6 +58,11 @@ PARAPHRASES: dict[str, list[str]] = {
     ],
 }
 
+# (intent, text) pairs, one per phrasing
+PARAPHRASE_CASES: list[tuple[str, str]] = [
+    (intent, text) for intent, texts in PARAPHRASES.items() for text in texts
+]
+
 # capability: negation. (affirmative sentence, same sentence negated, intent of the affirmative one)
 NEGATIONS: list[tuple[str, str, str]] = [
     ("I lost my card", "I did not lose my card", "lost_or_stolen_card"),

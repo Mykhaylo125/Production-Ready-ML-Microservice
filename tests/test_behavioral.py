@@ -10,7 +10,8 @@ Types: MFT = minimum functionality test (a simple case with a known answer), INV
 that must move the answer in a known direction).
 
 Each test allows a share of failures (a budget) instead of none, as CheckList does: one flipped
-case in thirty is noise, ten is a defect. Budgets were set from measured rates, see the README.
+case in thirty is noise, ten is a defect. A budget is the failure rate measured on models v1 and
+v2 plus some room; the measured rates are in the README (Behavioral tests).
 """
 
 import logging
@@ -21,8 +22,8 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from behavioral_cases import ENTITY_PAIRS, NEGATIONS, OFF_TOPIC, PARAPHRASES
-from checklist import FILLERS, PUNCTUATION, Failures, drop_letter, swap_letters
+from behavioral_cases import ENTITY_PAIRS, NEGATIONS, OFF_TOPIC, PARAPHRASE_CASES, PARAPHRASES
+from behavioral_helpers import FILLERS, PUNCTUATION, TYPOS, Failures, Perturbation
 from fastapi.testclient import TestClient
 
 from ml_service.api.app import create_app
@@ -34,11 +35,11 @@ from ml_service.manifest import MANIFEST_NAME, Manifest
 
 pytestmark = pytest.mark.behavioral
 
-Serve = Callable[[str], str]
+PredictIntent = Callable[[str], str]
 
 
-def _migrate() -> None:
-    """Create the schema in the database that the settings point to."""
+def _create_database(intent_names: list[str]) -> None:
+    """Migrate the database the settings point to and seed the model's intents into it."""
     # alembic's fileConfig replaces the root log handlers (also pytest's live-log handler) and
     # level: undo that right away, so the tests keep their logging
     root = logging.getLogger()
@@ -49,53 +50,65 @@ def _migrate() -> None:
         root.handlers[:] = handlers
         root.setLevel(level)
 
+    # startup refuses a database whose intents differ from the model's
+    engine = create_db_engine(get_settings().database.path)
+    with session_scope(engine) as session:
+        session.add_all(Intent(id=i, name=name) for i, name in enumerate(intent_names))
+    engine.dispose()
+
 
 @pytest.fixture(scope="module")
-def serve(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Serve]:
-    """`text -> intent answered by the API`: real app and model, temporary database, CPU."""
-    settings = get_settings()
-    version = os.environ.get("BEHAVIORAL_MODEL_VERSION", settings.serving.model_version)
-    model_dir: Path = settings.serving.model_root / settings.mlflow.registered_model_name / version
-    if not (model_dir / MANIFEST_NAME).is_file():
-        pytest.skip(f"no exported model at {model_dir}: run `python -m ml_service.train promote`")
-    intent_names = Manifest.model_validate_json(
-        (model_dir / MANIFEST_NAME).read_text()
-    ).intent_names
+def model_version() -> str:
+    # `or`: an empty BEHAVIORAL_MODEL_VERSION means "not set" instead of a path without a version
+    return os.environ.get("BEHAVIORAL_MODEL_VERSION") or get_settings().serving.model_version
 
+
+@pytest.fixture(scope="module")
+def model_dir(model_version: str) -> Path:
+    settings = get_settings()
+    path = settings.serving.model_root / settings.mlflow.registered_model_name / model_version
+    if not (path / MANIFEST_NAME).is_file():
+        pytest.skip(f"no exported model at {path}: run `python -m ml_service.train promote`")
+    return path
+
+
+@pytest.fixture(scope="module")
+def intent_names(model_dir: Path) -> list[str]:
+    return Manifest.model_validate_json((model_dir / MANIFEST_NAME).read_text()).intent_names
+
+
+@pytest.fixture(scope="module")
+def predict_intent(
+    tmp_path_factory: pytest.TempPathFactory, model_version: str, intent_names: list[str]
+) -> Iterator[PredictIntent]:
+    """`text -> intent answered by the API`: real app and model, temporary database, CPU."""
     # module-scoped, so no function-scoped `monkeypatch` fixture: the context undoes the overrides
     with pytest.MonkeyPatch.context() as env:
         env.setenv("DATABASE__PATH", str(tmp_path_factory.mktemp("behavioral") / "app.db"))
-        env.setenv("SERVING__MODEL_VERSION", version)
+        env.setenv("SERVING__MODEL_VERSION", model_version)
         env.setenv("SERVING__DEVICE", "cpu")  # same numbers on every machine
         get_settings.cache_clear()
-        _migrate()
-        # startup refuses a database whose intents differ from the model's, so seed them
-        engine = create_db_engine(get_settings().database.path)
-        with session_scope(engine) as session:
-            session.add_all(Intent(id=i, name=name) for i, name in enumerate(intent_names))
-        engine.dispose()
-
         try:
+            _create_database(intent_names)
             with TestClient(create_app()) as client:  # the lifespan loads the real model
 
-                def answer(text: str) -> str:
+                def predict(text: str) -> str:
                     response = client.post("/api/v1/predict", json={"text": text})
-                    response.raise_for_status()
+                    # the error body names the API's error code, which raise_for_status() hides
+                    assert response.status_code == 200, (
+                        f"{text!r}: HTTP {response.status_code} {response.text}"
+                    )
                     return response.json()["intent"]
 
-                yield answer
+                yield predict
         finally:
             get_settings.cache_clear()  # later tests must not see the temporary database
 
 
-def _cases() -> list[tuple[str, str]]:
-    return [(intent, text) for intent, texts in PARAPHRASES.items() for text in texts]
-
-
 def _check_invariance(
-    serve: Serve,
+    predict_intent: PredictIntent,
     name: str,
-    perturbations: tuple[Callable[[str], str | None], ...],
+    perturbations: tuple[Perturbation, ...],
     also_accept: frozenset[str] = frozenset(),
 ) -> Failures:
     """Perturb every sentence the model already gets right; the answer must stay the same.
@@ -103,50 +116,54 @@ def _check_invariance(
     `also_accept` lists answers that count as a pass besides the original intent.
     """
     failures = Failures(name)
-    for intent, text in _cases():
-        if serve(text) != intent:
+    for intent, text in PARAPHRASE_CASES:
+        if predict_intent(text) != intent:
             continue  # a wrong baseline is the MFT's job; counting it twice blurs the cause
         for perturb in perturbations:
             changed = perturb(text)
             if changed is None:
                 continue
-            answer = serve(changed)
+            answer = predict_intent(changed)
             ok = answer == intent or answer in also_accept
             failures.record(ok, f"{text!r} -> {changed!r}: {intent} became {answer}")
     return failures
 
 
-def test_mft_paraphrases_map_to_their_intent(serve: Serve):
+def test_every_case_names_an_intent_the_model_has(intent_names: list[str]):
+    # a misspelt intent would make its cases fail (MFT) or be skipped silently (INV, DIR)
+    used = {
+        *PARAPHRASES,
+        *(intent for _, _, intent in NEGATIONS),
+        *(intent for _, _, intent in ENTITY_PAIRS),
+    }
+    assert used <= set(intent_names), f"not model intents: {sorted(used - set(intent_names))}"
+
+
+def test_mft_paraphrases_map_to_their_intent(predict_intent: PredictIntent):
     # capability: vocabulary. Plain one-intent sentences are what the model was trained for.
-    # measured: v2 20 %, v1 17 %. Most misses are the right label under the 0.6 confidence bar.
+    # Most misses are the right label under the 0.6 confidence bar.
     failures = Failures("MFT paraphrases")
-    for intent, text in _cases():
-        answer = serve(text)
+    for intent, text in PARAPHRASE_CASES:
+        answer = predict_intent(text)
         failures.record(answer == intent, f"{text!r}: expected {intent}, got {answer}")
     failures.assert_rate_at_most(0.25)
 
 
-def test_inv_filler_words_do_not_change_the_intent(serve: Serve):
+def test_inv_filler_words_do_not_change_the_intent(predict_intent: PredictIntent):
     # a greeting or a thank-you says nothing about what the customer wants
-    # measured: v2 4 %, v1 4 %
-    _check_invariance(serve, "INV filler words", FILLERS).assert_rate_at_most(0.10)
+    _check_invariance(predict_intent, "INV filler words", FILLERS).assert_rate_at_most(0.10)
 
 
-def test_inv_punctuation_does_not_change_the_intent(serve: Serve):
+def test_inv_punctuation_does_not_change_the_intent(predict_intent: PredictIntent):
     # people end a question with "?", "!!!" or nothing; the request is the same
-    # measured: v2 2 %, v1 1 %
-    _check_invariance(serve, "INV punctuation", PUNCTUATION).assert_rate_at_most(0.10)
+    _check_invariance(predict_intent, "INV punctuation", PUNCTUATION).assert_rate_at_most(0.10)
 
 
-TYPOS = (swap_letters, drop_letter)
-
-
-def test_inv_typos_never_turn_into_another_intent(serve: Serve):
+def test_inv_typos_never_turn_into_another_intent(predict_intent: PredictIntent):
     # a human reads "chnage my pin" as "change my pin". Falling back to "unknown" is acceptable
     # (the client can ask again); a different confident intent misleads the customer.
-    # measured: v2 9 %
     failures = _check_invariance(
-        serve, "INV typos (wrong intent)", TYPOS, frozenset({UNKNOWN_INTENT})
+        predict_intent, "INV typos (wrong intent)", TYPOS, frozenset({UNKNOWN_INTENT})
     )
     failures.assert_rate_at_most(0.15)
 
@@ -154,43 +171,45 @@ def test_inv_typos_never_turn_into_another_intent(serve: Serve):
 @pytest.mark.xfail(
     strict=True, reason="known weakness: one typo drops confidence below 0.6 (README bug report)"
 )
-def test_inv_typos_keep_the_answer(serve: Serve):
+def test_inv_typos_keep_the_answer(predict_intent: PredictIntent):
     # the stricter form of the test above: the answer must not change at all.
-    # measured: v2 66 %, v1 59 %. Strict xfail: when a retrained model passes, this test fails
-    # on purpose, so the xfail and the README bug report get updated.
-    _check_invariance(serve, "INV typos (any change)", TYPOS).assert_rate_at_most(0.15)
+    # Strict xfail: when a retrained model passes, this test fails on purpose, so the xfail
+    # and the README bug report get updated.
+    _check_invariance(predict_intent, "INV typos (any change)", TYPOS).assert_rate_at_most(0.15)
 
 
 @pytest.mark.xfail(
     strict=True, reason="known weakness: the model ignores negation (README bug report)"
 )
-def test_dir_negation_removes_the_intent(serve: Serve):
+def test_dir_negation_removes_the_intent(predict_intent: PredictIntent):
     # "I did not lose my card" is not a lost-card report, so the lost-card answer must go.
-    # measured: v2 100 %, v1 88 %. Strict xfail, same reason as the typo test.
+    # Strict xfail, same reason as the typo test.
     failures = Failures("DIR negation")
     for affirmative, negated, intent in NEGATIONS:
-        if serve(affirmative) != intent:
+        if predict_intent(affirmative) != intent:
             continue
-        answer = serve(negated)
+        answer = predict_intent(negated)
         failures.record(answer != intent, f"{negated!r}: still answered {answer}")
     failures.assert_rate_at_most(0.25)
 
 
-def test_dir_naming_an_entity_moves_the_intent_towards_it(serve: Serve):
+def test_dir_naming_an_entity_moves_the_intent_towards_it(predict_intent: PredictIntent):
     # saying "Apple Pay" or "virtual card" names the product the customer asks about
-    # measured: v2 0 %, v1 0 % (with 5 cases one flip is already 20 %)
     failures = Failures("DIR entities")
     for base, with_entity, expected in ENTITY_PAIRS:
-        answer = serve(with_entity)
-        failures.record(answer == expected, f"{base!r} -> {with_entity!r}: got {answer}")
+        before = predict_intent(base)
+        if before == expected:
+            continue  # nothing to move: this pair would not test a direction
+        answer = predict_intent(with_entity)
+        failures.record(answer == expected, f"{base!r} ({before}) -> {with_entity!r}: got {answer}")
     failures.assert_rate_at_most(0.20)
 
 
-def test_mft_off_topic_input_is_answered_unknown(serve: Serve):
-    # the model has 77 classes and no "other": a confident intent for these is always wrong
-    # measured: v2 0 %, v1 0 %. The closest call is 0.596 against the 0.6 bar: one flip is allowed.
+def test_mft_off_topic_input_is_answered_unknown(predict_intent: PredictIntent):
+    # the model has 77 classes and no "other": a confident intent for these is always wrong.
+    # The closest call on v2 is 0.596 against the 0.6 bar, so one flip is allowed.
     failures = Failures("MFT off-topic")
     for text in OFF_TOPIC:
-        answer = serve(text)
+        answer = predict_intent(text)
         failures.record(answer == UNKNOWN_INTENT, f"{text!r}: answered {answer}")
     failures.assert_rate_at_most(0.10)
