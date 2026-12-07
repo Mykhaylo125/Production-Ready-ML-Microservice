@@ -566,7 +566,7 @@ uv run pytest -m behavioral -o log_cli=true --log-cli-level=INFO    # also print
 ```
 
 - A plain `uv run pytest` skips the behavioral tests. The `behavioral` marker and this default are set in `pyproject.toml`. Naming the file (`pytest tests/test_behavioral.py`) is not enough: you still need `-m behavioral`, otherwise all its tests are deselected.
-- The behavioral tests use the version in `serving.model_version` (currently `2`) unless `BEHAVIORAL_MODEL_VERSION` says otherwise. They run on the CPU, so the numbers are the same on every machine.
+- The behavioral tests use the version in `serving.model_version` (currently `2`) unless `BEHAVIORAL_MODEL_VERSION` says otherwise. They run on the CPU, which removes differences between GPUs.
 - They do not need Docker or a running service. Each test run starts the real FastAPI app inside the test process (`TestClient`), with the real model and a temporary SQLite file. Nothing is written to `data/app.db` or to the Docker volumes.
 - If `models/banking-intent-classifier/<version>/` does not exist, the behavioral tests are skipped with a message that names the missing folder. They never download anything.
 
@@ -618,7 +618,8 @@ Notes on the choices:
 - **The off-topic list is new.** The twelve sentences used for the threshold table in [Unknown intents](#unknown-intents) were not saved. This list is kept in the repository, and all twelve are rejected at 0.6 as well.
 - The INV tests start only from sentences the model already answers correctly. A wrong starting answer is a problem for the MFT, and counting it twice would hide which test found it. The negation and entity tests also skip pairs that do not qualify (a wrong affirmative answer, or a base sentence that already gives the target intent).
 - A small test checks that every intent name used in the cases exists in the model, because a misspelt name would make cases fail or be skipped without notice.
-- The numbers above come from one run on the CPU with the exported models in `models/` (both trained on data version `7cc353ac1950`). They are repeatable because the perturbations use no random numbers.
+- The numbers above come from one run on the CPU with the exported models in `models/`: v2 is MLflow run `418c316e6c06`, v1 is run `e2a431405dfa`, both trained on data version `7cc353ac1950` from base model revision `12040accade4`.
+- The inputs are identical on every run, because the perturbations use no random numbers. The model's confidence values can still move a little with another PyTorch version or CPU, so read the rates as a baseline for this setup, not as exact values. The most sensitive case is `what time is it in Tokyo` on v2 (0.596 against the 0.6 bar), which is why the off-topic budget allows one flip.
 
 ### Bug report: what accuracy hid
 

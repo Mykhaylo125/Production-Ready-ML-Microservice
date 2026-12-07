@@ -28,7 +28,7 @@ from fastapi.testclient import TestClient
 
 from ml_service.api.app import create_app
 from ml_service.api.schemas import UNKNOWN_INTENT
-from ml_service.config import PROJECT_ROOT, get_settings
+from ml_service.config import PROJECT_ROOT, Settings, get_settings
 from ml_service.db.models import Intent
 from ml_service.db.session import create_db_engine, session_scope
 from ml_service.manifest import MANIFEST_NAME, Manifest
@@ -58,14 +58,20 @@ def _create_database(intent_names: list[str]) -> None:
 
 
 @pytest.fixture(scope="module")
-def model_version() -> str:
-    # `or`: an empty BEHAVIORAL_MODEL_VERSION means "not set" instead of a path without a version
-    return os.environ.get("BEHAVIORAL_MODEL_VERSION") or get_settings().serving.model_version
+def settings() -> Settings:
+    """The real configuration, read fresh: an earlier test module may have left its own cached."""
+    get_settings.cache_clear()
+    return get_settings()
 
 
 @pytest.fixture(scope="module")
-def model_dir(model_version: str) -> Path:
-    settings = get_settings()
+def model_version(settings: Settings) -> str:
+    # `or`: an empty BEHAVIORAL_MODEL_VERSION means "not set" instead of a path without a version
+    return os.environ.get("BEHAVIORAL_MODEL_VERSION") or settings.serving.model_version
+
+
+@pytest.fixture(scope="module")
+def model_dir(settings: Settings, model_version: str) -> Path:
     path = settings.serving.model_root / settings.mlflow.registered_model_name / model_version
     if not (path / MANIFEST_NAME).is_file():
         pytest.skip(f"no exported model at {path}: run `python -m ml_service.train promote`")
@@ -84,11 +90,14 @@ def predict_intent(
     """`text -> intent answered by the API`: real app and model, temporary database, CPU."""
     # module-scoped, so no function-scoped `monkeypatch` fixture: the context undoes the overrides
     with pytest.MonkeyPatch.context() as env:
-        env.setenv("DATABASE__PATH", str(tmp_path_factory.mktemp("behavioral") / "app.db"))
+        database = tmp_path_factory.mktemp("behavioral") / "app.db"
+        env.setenv("DATABASE__PATH", str(database))
         env.setenv("SERVING__MODEL_VERSION", model_version)
-        env.setenv("SERVING__DEVICE", "cpu")  # same numbers on every machine
+        env.setenv("SERVING__DEVICE", "cpu")  # no GPU differences
         get_settings.cache_clear()
         try:
+            # an override that is silently ignored would migrate and fill the real data/app.db
+            assert get_settings().database.path == database, "the temporary database is not used"
             _create_database(intent_names)
             with TestClient(create_app()) as client:  # the lifespan loads the real model
 
