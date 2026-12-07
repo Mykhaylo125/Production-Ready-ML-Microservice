@@ -5,7 +5,6 @@ import numpy as np
 import pytest
 import torch
 from sqlalchemy import Engine
-from train_helpers import INTENT_NAMES, seed_dataset, tiny_model, tiny_tokenizer
 from transformers import BertConfig, BertForSequenceClassification, EvalPrediction
 
 from ml_service.config import get_settings
@@ -22,6 +21,7 @@ from ml_service.train.experiments import select_experiments
 from ml_service.train.metrics import compute_metrics, per_class_report_csv
 from ml_service.train.model import apply_strategy, count_parameters
 from ml_service.train.trainer import build_training_args, weighted_cross_entropy
+from tests.helpers.train import INTENT_NAMES, seed_dataset, tiny_model, tiny_tokenizer
 
 
 def _trainable_names(model: torch.nn.Module) -> set[str]:

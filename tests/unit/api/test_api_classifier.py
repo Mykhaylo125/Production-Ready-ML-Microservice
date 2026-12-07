@@ -2,12 +2,12 @@ import json
 from pathlib import Path
 
 import pytest
-from api_helpers import make_manifest
-from train_helpers import INTENT_NAMES, tiny_model, tiny_tokenizer
 
 from ml_service.api.classifier import IntentClassifier, resolve_device
 from ml_service.api.errors import StartupError
 from ml_service.manifest import MANIFEST_NAME
+from tests.helpers.api import make_manifest
+from tests.helpers.train import INTENT_NAMES, tiny_model, tiny_tokenizer
 
 
 def export(directory: Path, *, labeled: bool = True, version: str = "2") -> Path:

@@ -4,7 +4,8 @@ A wrong perturbation or a wrong budget check would silently weaken every behavio
 """
 
 import pytest
-from behavioral_helpers import FILLERS, PUNCTUATION, Failures, drop_letter, swap_letters
+
+from tests.helpers.behavioral import FILLERS, PUNCTUATION, Failures, drop_letter, swap_letters
 
 SENTENCE = "how do I change my pin"
 

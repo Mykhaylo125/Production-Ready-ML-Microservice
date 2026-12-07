@@ -7,15 +7,15 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from api_helpers import FakeClassifier
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
-from train_helpers import INTENT_NAMES
 
 from ml_service.api.app import create_app
 from ml_service.config import get_settings
 from ml_service.db.models import Intent
 from ml_service.db.session import create_db_engine, session_scope
+from tests.helpers.api import FakeClassifier
+from tests.helpers.train import INTENT_NAMES
 
 ClientFactory = Callable[..., TestClient]
 

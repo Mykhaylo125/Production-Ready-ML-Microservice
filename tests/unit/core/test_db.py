@@ -12,12 +12,12 @@ from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ml_service.config import PROJECT_ROOT
 from ml_service.db.models import DatasetVersion, Intent, Prediction, Sample, Split
 from ml_service.db.repository import current_dataset_version, mark_dataset_version_loaded
 from ml_service.db.session import BUSY_TIMEOUT_MS, session_scope
 from ml_service.db.types import UTCDateTime
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_TABLES = {"dataset_versions", "intents", "samples", "predictions"}
 INITIAL_REVISION = "3635f5be6825"
 
@@ -250,7 +250,7 @@ def test_timestamp_migration_downgrade_keeps_rows(raw_engine: Engine, alembic_cf
 def _config_with_extra_migration(alembic_cfg: Config, tmp_path: Path, upgrade_body: str) -> Config:
     """Copy of the real migrations plus one throwaway revision on top, to exercise env.py."""
     scripts = tmp_path / "migrations_copy"
-    shutil.copytree(REPO_ROOT / "migrations", scripts)
+    shutil.copytree(PROJECT_ROOT / "migrations", scripts)
     head = ScriptDirectory.from_config(alembic_cfg).get_current_head()
     body = textwrap.indent(textwrap.dedent(upgrade_body).strip("\n"), "    ")
     revision_file = (
@@ -261,7 +261,7 @@ def _config_with_extra_migration(alembic_cfg: Config, tmp_path: Path, upgrade_bo
         "def downgrade():\n    pass\n"
     )
     (scripts / "versions" / "extra.py").write_text(revision_file)
-    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg = Config(str(PROJECT_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(scripts))
     return cfg
 

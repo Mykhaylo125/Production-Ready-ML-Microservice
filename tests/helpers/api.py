@@ -2,10 +2,9 @@
 
 import time
 
-from train_helpers import INTENT_NAMES
-
 from ml_service.api.classifier import RawPrediction
 from ml_service.manifest import Manifest
+from tests.helpers.train import INTENT_NAMES
 
 PREDICT = "/api/v1/predict"
 

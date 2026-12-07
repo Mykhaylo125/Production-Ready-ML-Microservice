@@ -22,8 +22,6 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from behavioral_cases import ENTITY_PAIRS, NEGATIONS, OFF_TOPIC, PARAPHRASE_CASES, PARAPHRASES
-from behavioral_helpers import FILLERS, PUNCTUATION, TYPOS, Failures, Perturbation
 from fastapi.testclient import TestClient
 
 from ml_service.api.app import create_app
@@ -32,6 +30,14 @@ from ml_service.config import PROJECT_ROOT, Settings, get_settings
 from ml_service.db.models import Intent
 from ml_service.db.session import create_db_engine, session_scope
 from ml_service.manifest import MANIFEST_NAME, Manifest
+from tests.helpers.behavioral import FILLERS, PUNCTUATION, TYPOS, Failures, Perturbation
+from tests.helpers.behavioral_cases import (
+    ENTITY_PAIRS,
+    NEGATIONS,
+    OFF_TOPIC,
+    PARAPHRASE_CASES,
+    PARAPHRASES,
+)
 
 pytestmark = pytest.mark.behavioral
 
