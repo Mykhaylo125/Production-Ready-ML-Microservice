@@ -61,7 +61,8 @@ Tools (ruff and pyright are configured in `pyproject.toml`):
 uv run ruff check                 # lint (add --fix to apply safe fixes)
 uv run ruff format --diff         # preview formatting; `ruff format --check` for CI-style check
 uv run pyright                    # static typing, "standard" mode
-uv run pytest                     # tests
+uv run pytest                     # unit tests
+uv run pytest -m behavioral       # model behavior tests (need models/, see Testing)
 uv run pre-commit run --all-files # run every hook on the whole repo
 ```
 
@@ -550,6 +551,114 @@ Result: `etl` started and exited 0, `mlflow` became healthy, and only then did `
 - Non-root: `docker run --rm --entrypoint id ml-service-<name>` reports `uid=10001` for `mlflow`, `etl`, `train` and `api`.
 - Slim runtime: `command -v uv gcc cc make git pip` finds nothing inside any of the four images (the builder stage is not shipped). Sizes: `etl` 910 MB, `mlflow` 1.34 GB, `api` 2.22 GB, `train` 2.46 GB (torch dominates the last two).
 - Cache layering: after appending a comment to a file under `src/`, rebuilding `Dockerfile.serve` reused the dependency layer (`uv sync --locked ... --no-install-project`, `CACHED`) and re-ran only the steps from `COPY src` onward.
+
+## Testing
+
+There are two kinds of tests. Unit tests check that the code does what we wrote. Behavioral tests check how the trained model behaves on inputs that an accuracy score never looks at.
+
+### Running the tests
+
+```bash
+uv run pytest                  # unit tests: about 20 seconds, no model weights needed
+uv run pytest -m behavioral    # behavioral tests: need the exported model in models/
+BEHAVIORAL_MODEL_VERSION=1 uv run pytest -m behavioral    # the same tests on another model version
+uv run pytest -m behavioral -o log_cli=true --log-cli-level=INFO    # also print every failure rate
+```
+
+- A plain `uv run pytest` skips the behavioral tests. The `behavioral` marker and this default are set in `pyproject.toml`.
+- The behavioral tests use the version in `serving.model_version` (currently `2`) unless `BEHAVIORAL_MODEL_VERSION` says otherwise. They run on the CPU, so the numbers are the same on every machine.
+- They do not need Docker or a running service. Each test run starts the real FastAPI app inside the test process (`TestClient`), with the real model and a temporary SQLite file. Nothing is written to `data/app.db` or to the Docker volumes.
+- If `models/banking-intent-classifier/<version>/` does not exist, the behavioral tests are skipped with a message that names the missing folder. They never download anything.
+
+### What the unit tests cover
+
+There are 231 unit tests. None of them loads real model weights or touches the network.
+
+| Area | Test files | What is checked |
+|---|---|---|
+| API endpoints | `test_api.py`, `test_api_observability.py`, `test_api_main.py` | Valid and invalid requests, the error body, the 504 timeout, the cap on pending requests, request ids, health and readiness, input limits, graceful shutdown, and that user text never appears in logs |
+| Model loading | `test_api_classifier.py` | The checks at startup (manifest, version, labels) and device choice |
+| ETL transform and load | `test_etl_transform.py`, `test_etl_extract.py`, `test_etl_load.py`, `test_etl_pipeline.py` | Cleaning rules, deduplication, leakage removal, stable dataset version hash, and a second run that changes nothing |
+| Database layer | `test_db.py` | Migrations (also with data in the tables), constraints, UTC timestamps, current dataset version |
+| Configuration | `test_config.py` | Profiles, overrides from the environment, and clear errors for broken YAML |
+| Logging | `test_logging_setup.py` | JSON format and request id in every line |
+| Training and promotion | `test_train_unit.py`, `test_train_end_to_end.py`, `test_train_promote.py` | Freezing strategies, class-weighted loss, metrics, MLflow runs, registry alias and model export, using a tiny model built inside the test |
+| Containers | `test_containers.py` | Dockerfile, Compose and `.dockerignore` rules |
+
+The model is replaced by a fake in the API tests (`FakeClassifier` in `tests/api_helpers.py`), so the tests check how the API behaves and not what the model knows. The fake can answer slowly or fail on demand, which is how the timeout and error paths are tested.
+
+### Behavioral tests
+
+Accuracy is one number for the whole test set. It cannot tell you that the model fails on a certain kind of input. The behavioral tests follow the CheckList method ([Ribeiro et al., ACL 2020](https://arxiv.org/abs/2005.04118)): pick one capability the model should have, write inputs for it, and count how many fail. There are three test types:
+
+- **MFT (minimum functionality test):** a simple input with a known right answer.
+- **INV (invariance test):** change the input in a way that keeps its meaning. The answer must stay the same.
+- **DIR (directional expectation test):** change the input in a way that must move the answer in a known direction.
+
+The tests live in `tests/test_behavioral.py`. The inputs are in `tests/behavioral_cases.py` and are written by hand, not taken from Banking77, so they cannot overlap with the training or test data. Every test sends its text to `POST /api/v1/predict` and checks the intent in the response. This is what a client would receive, including the `unknown` answer when the confidence is below `serving.min_confidence` (0.6). The tests do not repeat that rule: the API applies it.
+
+Each test has a **budget**: the share of cases that may fail. A budget of zero would make a test fail on one unlucky sentence, so each budget is the measured failure rate plus some room. Two tests describe weaknesses that exist today. They are marked `xfail(strict=True)`: the suite stays green now, and it turns red on the day a better model passes them, which is the signal to remove the mark and update the bug report below.
+
+| Capability | Type | What the test does | Why the expectation is fair | Budget | v2 (served) | v1 |
+|---|---|---|---|---|---|---|
+| Vocabulary | MFT | 10 intents, 3 own phrasings each (30 cases): the right intent must come back | These are clear, plain requests | 25 % | 20 % | 17 % |
+| Robustness: filler words | INV | Add a greeting or a thank-you | They add no banking meaning | 10 % | 4 % | 4 % |
+| Robustness: punctuation | INV | End with `?`, `!!!`, `.` or `...` | People write this in many ways, the request is the same | 10 % | 2 % | 1 % |
+| Robustness: typos, wrong intent | INV | Swap or drop one letter in a long word. `unknown` is accepted, another intent is not | A person reads `chnage` as `change`. Saying "I am not sure" is fine, a confident wrong answer is not | 15 % | 9 % | 9 % |
+| Robustness: typos, any change | INV | Same inputs, but the answer must not change at all | Same reason, stricter | 15 % | **66 %** (xfail) | 59 % |
+| Negation | DIR | Negate a sentence the model gets right: the old intent must go away | "I did not lose my card" is not a lost-card report | 25 % | **100 %** (xfail) | 88 % |
+| Named entity | DIR | Add `Apple Pay`, `Google Pay` or `virtual` to a sentence: the answer must move to the intent of that product | The entity names the product the customer asks about | 20 % | 0 % | 0 % |
+| Out-of-domain | MFT | 12 off-topic sentences must be answered `unknown` | The model has no "other" class, so a confident intent is always wrong | 10 % | 0 % | 0 % |
+
+Notes on the choices:
+
+- **Casing is not tested.** The tokenizer lowercases everything, so the test would always pass.
+- **Typos have two tests** because the failures are of two very different kinds (see bug 2).
+- **The off-topic list is new.** The twelve sentences used for the threshold table in [Unknown intents](#unknown-intents) were not saved. This list is kept in the repository, and all twelve are rejected at 0.6 as well.
+- The INV tests start only from sentences the model already answers correctly. A wrong starting answer is a problem for the MFT, and counting it twice would hide which test found it.
+- The numbers above come from one run on the CPU with the exported models in `models/` (both trained on data version `7cc353ac1950`). They are repeatable because the perturbations use no random numbers.
+
+### Bug report: what accuracy hid
+
+The served model (v2) scores **91.5 % accuracy and 0.915 macro-F1** on the Banking77 test split. Those numbers are good, and they say nothing about the four problems below. Each one was found by the behavioral tests or by the probing that came before them.
+
+#### Bug 1: negation is ignored
+
+- **Steps:** `curl -s localhost:8000/api/v1/predict -H 'content-type: application/json' -d '{"text": "I did not lose my card"}'`
+- **Expected:** not `lost_or_stolen_card`. `unknown` or another intent would be acceptable.
+- **Actual:** `{"intent":"lost_or_stolen_card","confidence":0.71,...}`
+- **How common:** all 8 negated test sentences keep their original intent on v2, and 7 of 8 on v1. Most come back with very high confidence, for example `I do not want to close my account` gives `terminate_account` at 0.96, and `my payment was not declined` gives `declined_card_payment` at 0.90.
+- **v1 against v2:** the only negated sentence that v1 did not answer was `I did not lose my card`. v1 had 0.57 confidence, just under the 0.6 bar, so the API said `unknown`. v2 has 0.71 and answers `lost_or_stolen_card`. v1 was not smarter: it was only less sure. The model that wins on validation F1 is therefore worse on this sentence, and the F1 scores (0.894 against 0.901 on validation) show none of it.
+- **Impact:** a customer who says they still have their card is handled as a lost-card case.
+- **Why accuracy missed it:** 666 of the 3,079 test sentences (22 %) contain a word such as `not`, `no` or `n't`. In the examples we read, the negation is part of the complaint (`my card has not arrived yet`, `I still don't have my card`) and never turns the meaning around. A model can score well by treating `not` as a hint for the same topic, so the test set rewards exactly the habit that causes this bug. We read a handful of sentences, not all 666.
+- **Next step (not done here):** add negated sentences with the right labels to the training data, or route sentences with a negation word to a human or to `unknown`.
+
+#### Bug 2: one typo can change the answer
+
+- **Steps:** `curl -s localhost:8000/api/v1/predict -H 'content-type: application/json' -d '{"text": "how do I chagne my pin"}'`
+- **Expected:** `change_pin`, or `unknown`.
+- **Actual:** `{"intent":"get_physical_card","confidence":0.81,...}`. The correctly spelled sentence gives `change_pin` at 0.96.
+- **How common:** one swapped or missing letter changed the answer in 29 of 44 cases on v2 (66 %, and 59 % on v1). In 25 of the 29 the model fell below 0.6 and the API answered `unknown`. That is annoying but safe. In the other 4 (9 %) the answer was a different intent with high confidence: `how do I chagne my pin` gives `get_physical_card` (0.81), `why was my payment declned` gives `reverted_card_payment` (0.87), and `how do I get a virutal card` gives `order_physical_card` (0.75).
+- **Impact:** typing mistakes are normal in a chat box. They often make the service say `unknown`, and sometimes they send the customer to the wrong topic.
+- **Why accuracy missed it:** Banking77 sentences are mostly well written. The cause is probably that a misspelled word is cut into word pieces that the model never saw in training. We did not check this.
+- **Next step (not done here):** add typo noise to the training data, or run a spell checker before the model.
+
+#### Bug 3: two requests in one message, one is lost
+
+- **Steps:** `curl -s localhost:8000/api/v1/predict -H 'content-type: application/json' -d '{"text": "I lost my card and also want to change my pin"}'`
+- **Expected:** at least a sign that the message has two parts, or `unknown`.
+- **Actual:** `{"intent":"change_pin","confidence":0.95,...}`. The urgent part (the lost card) is dropped, and the confidence is high.
+- **Impact:** the answer looks certain, but it covers only half of the message.
+- **Limit of this finding:** this was found by hand. It has no automated test, because a model with one label per sentence has no single right answer here. It is a design limit (one intent per message), and it is listed so that nobody is surprised by it.
+
+#### Bug 4: the 0.6 bar works, but with very little room
+
+- **Where it shows:** the off-topic sentence `what time is it in Tokyo` gets `card_delivery_estimate` with confidence **0.596** on v2. That is 0.004 under the bar. All twelve off-topic sentences are rejected, but one is almost accepted. The same bar also rejects good answers: 6 of the 30 own paraphrases fail on v2. All 6 have confidence below 0.6, so the client receives `unknown` and never a wrong intent. Two of the six had the right label with 0.47 and 0.48 (`how long does a transfer take`, `I tried to add money to my account but it did not work`).
+- **Impact:** after any retraining, one off-topic sentence could slip over 0.6 without any other sign. The softmax confidence is also not calibrated, so 0.6 is a rule of thumb and not a probability.
+- **Why accuracy missed it:** accuracy only looks at sentences the model should know. It has nothing to say about inputs it should reject.
+- **Next step (not done here):** keep the off-topic list, which is now in `tests/behavioral_cases.py`, and re-run the behavioral tests after each retraining. A calibration step would be a better long-term fix.
+
+**What to take from this:** the test split is made of clean, single-request sentences. A score on it measures how well the model does on that kind of input. It cannot measure what happens when a customer makes a typo, negates a sentence, asks two things, or writes about something else. The behavioral tests keep those cases in the repository, so a future model can be compared on them and not only on accuracy.
 
 ## Dependencies
 
