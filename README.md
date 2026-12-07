@@ -33,12 +33,12 @@ Copy `.env.example` to `.env` and fill in values when configuration lands (stage
 src/ml_service/   application code (src layout: imports always hit the installed package)
   config.py       typed settings    db/    ORM models, sessions, queries    etl/   extract, transform, load
   train/          fine-tuning: data, model, trainer, MLflow tracking, promote
-  api/            FastAPI service: app factory, routes, schemas, errors, classifier, inference runner
+  api/            FastAPI service: app factory, routes, health probes, middleware, schemas, errors, classifier, inference runner
 configs/          YAML runtime configuration (default + per-profile overrides)
 migrations/       Alembic migrations: the only place the database schema is defined
 alembic.ini       Alembic settings (the database URL comes from the app config, not from here)
 tests/            test suite
-.pre-commit-config.yaml  commit-time checks (ruff, pyright)
+.pre-commit-config.yaml  commit-time checks (gitleaks, ruff, pyright)
 .github/pull_request_template.md  PR description structure
 Dockerfile.mlflow / .train / .api, compose.yaml   MLflow tracking server, the training job, the API
 pyproject.toml    project metadata, dependencies, tooling config
@@ -270,6 +270,8 @@ curl -s localhost:8000/api/v1/model   # lineage of the loaded artifact
 | --- | --- |
 | `POST /api/v1/predict` | `{"text": ...}` -> `{intent, confidence, model_version, request_id}` |
 | `GET /api/v1/model` | version, run id, data version, base model + revision, validation/test metrics, device |
+| `GET /health` | liveness: `{"status": "ok"}` while the process answers (see [Observability](#logging-health-checks-and-input-limits)) |
+| `GET /ready` | readiness: 200 `{"status": "ready", "model_version": ...}` when the model is loaded and the service is not shutting down, else 503 |
 
 ### Which model is served
 
@@ -308,7 +310,8 @@ Every failure has one body shape, whichever internal exception caused it:
 | Status | `code` | When |
 | --- | --- | --- |
 | 422 | `validation_error` | body is not valid (`details` lists the fields) |
-| 422 | `invalid_input` | text longer than `serving.max_text_chars` |
+| 413 | `input_too_long` | text longer than `serving.max_text_chars` (the message states the size and the limit) |
+| 413 | `request_too_large` | `Content-Length` above `api.max_body_bytes`, refused before the body is read |
 | 404 / 405 | `not_found` / `method_not_allowed` | unknown route or method |
 | 500 | `inference_failed` | the model raised on this input |
 | 500 | `internal_error` | anything unexpected; details are logged, never returned |
@@ -316,7 +319,7 @@ Every failure has one body shape, whichever internal exception caused it:
 | 503 | `model_unavailable` | request arrived while the service is not running |
 | 504 | `inference_timeout` | no answer within `api.request_timeout_seconds` |
 
-Domain errors are `ApiError` subclasses (`errors.py`); handlers translate them. The one catch-all handler is an app-boundary safety net that logs the traceback and returns a generic 500. Each response carries an `X-Request-ID` header: the client's own id if it is a short `[A-Za-z0-9._-]` string, otherwise a generated one. The same id is stored with the prediction. Expected conditions (bad input, overload, timeout) are logged as warnings; a 500 is logged as an error with its traceback, including the chained cause behind the generic client message.
+Domain errors are `ApiError` subclasses (`errors.py`); handlers translate them. The one catch-all handler is an app-boundary safety net that logs the traceback and returns a generic 500. Each response carries an `X-Request-ID` header: the client's own id if it is a short `[A-Za-z0-9._-]` string, otherwise a generated one. The same id is stored with the prediction. Every handled error is logged: expected conditions (bad input, oversized input, overload, timeout, unknown route) as warnings, with the field names but never the submitted values; a 500 is logged as an error with its traceback, including the chained cause behind the generic client message.
 
 ### Unknown intents
 
@@ -338,7 +341,63 @@ Each served prediction is stored (request id, intent, confidence, model version,
 
 ### Lifespan and graceful shutdown
 
-Startup and cleanup live in FastAPI's lifespan. On start it opens the database, loads and warms up the model and checks that both agree; any failure aborts startup with a message (and releases what was already opened). On SIGTERM uvicorn stops accepting connections and waits up to `api.shutdown_timeout_seconds` (10 s, the same setting as `--timeout-graceful-shutdown`) for in-flight requests, which is far more than the few milliseconds a prediction takes; then the lifespan stops the inference worker, disposes the database engine and releases the model (and the GPU cache). In Compose `stop_grace_period` is 15 s, deliberately longer than the 10 s, otherwise Docker would SIGKILL the process while it drains.
+Startup and cleanup live in FastAPI's lifespan. On start it opens the database, loads and warms up the model and checks that both agree; any failure aborts startup with a message (and releases what was already opened). On SIGTERM the service first drains (see [Observability](#logging-health-checks-and-input-limits)), then uvicorn stops accepting connections and waits up to `api.shutdown_timeout_seconds` (10 s, the same setting as `--timeout-graceful-shutdown`) for in-flight requests, which is far more than the few milliseconds a prediction takes; then the lifespan stops the inference worker, disposes the database engine and releases the model (and the GPU cache). In Compose `stop_grace_period` is 15 s, deliberately longer than the 2 s drain plus the 10 s grace period, otherwise Docker would SIGKILL the process while it drains.
+
+### Logging, health checks and input limits
+
+**Logs** go through Python's `logging`, configured once per entrypoint (`logging_setup.py`; ETL, training and the API share it). `logging.format` is `text` in dev and `json` in prod: one JSON object per line, so any log aggregator can ingest it. uvicorn's own loggers are routed through the same handler and its access log is replaced by the request line below, so nothing on stdout is in another format. A line looks like this (`jq -c .` over the container output parses every line):
+
+```json
+{"timestamp": "2026-12-07T10:15:02.314+00:00", "level": "INFO", "logger": "ml_service.api.routes", "message": "Inference: 17 chars, 8.2 ms, card_arrival (0.97)", "request_id": "5f0c...", "input_chars": 17, "latency_ms": 8.2, "intent": "card_arrival", "confidence": 0.9712, "unknown": false}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `timestamp`, `level`, `logger`, `message` | always present; the timestamp is UTC with millisecond precision |
+| `request_id` | present on every record written while a request is handled (also in the background task that stores the prediction), absent at startup and in ETL/training |
+| `exception` | the full traceback, on every error record that has one |
+| other keys | structured fields of that event (`method`, `path`, `status`, `duration_ms`, `input_chars`, `latency_ms`, `load_seconds`, ...) |
+
+What is logged, and at which level:
+
+| Event | Level | Content |
+| --- | --- | --- |
+| startup, model load, ready, drain, shutdown, stopped | INFO | model load time in `load_seconds` (includes the warm-up pass), model lineage, device, profile |
+| every request | INFO | `Request` line: method, path, status, `duration_ms` (probes `/health` and `/ready` only at DEBUG: orchestrators poll them every few seconds) |
+| every prediction | INFO | `Inference` line: `input_chars`, `latency_ms`, intent (or `unknown`), confidence |
+| handled errors (4xx/5xx from domain errors, validation, 404...) | WARNING | code and message; a server-side fault (500) is ERROR with the traceback and its chained cause |
+| unhandled exceptions | ERROR | traceback; the client only gets a generic 500 with the request id |
+
+**Request id.** The `X-Request-ID` header (the client's, if it matches `[A-Za-z0-9._-]{1,64}`, else a generated one) is set by the middleware, echoed in the response header and in the error body, stored in `predictions.request_id`, and stamped on every log record through a context variable. To trace one request: `grep <request_id>` the logs, or look the id up in the table.
+
+**Privacy.** The user's text is never logged, at any level: the `Inference` line has its length only, and validation errors log field names, not values. The `predictions` table keeps a truncated copy (`serving.stored_text_max_chars`). This is covered by a test that sends a marker string through a successful, an oversized and an invalid request at DEBUG and searches every record.
+
+**`/health` and `/ready`** are unversioned probes, outside `/api/v1`.
+
+| Endpoint | Answers 200 when | Does not check |
+| --- | --- | --- |
+| `/health` (liveness) | the process responds | any dependency: restarting the process would not fix a database problem, so it must not trigger one |
+| `/ready` (readiness) | the model is loaded and the service is not shutting down | the database: a failed audit write never fails a prediction, so it does not make the service unable to serve |
+
+Two limits of what a probe can observe, because of how uvicorn works:
+
+- uvicorn starts listening only after startup (the model load) finished, so before that a probe sees "connection refused", not a 503. The not-loaded state is still modelled (an app whose lifespan has not run answers 503 on `/ready`, which is tested), and a failed load makes the process exit instead of serving half-ready.
+- on SIGTERM uvicorn closes its socket immediately, so a flag set in the lifespan shutdown could never be seen. `DrainingServer` (`api/__main__.py`) therefore flips `/ready` to 503 first and keeps serving for `api.shutdown_drain_seconds` (2 s in the default config, 0 in dev), so a load balancer can stop routing here before connections are refused. Requests that still arrive during the drain are answered normally. Try it: `docker compose up -d api`, `docker compose kill -s SIGTERM api` and `curl -i localhost:8000/ready` within two seconds: 503, then connection refused.
+
+**Input limits** are enforced before any inference:
+
+- `serving.max_text_chars` (1000, an order of magnitude above the longest banking77 message; the model itself takes at most 512 tokens and truncates beyond that): longer text is rejected with 413 `input_too_long`, e.g. "Request rejected: the text has 1203 characters, which exceeds the configured input limit of 1000".
+- `api.max_body_bytes` (16384): a request declaring a larger `Content-Length` is refused with 413 `request_too_large` before its body is read or parsed. A chunked upload without a length header is not caught by this one (only by the text limit, after parsing); a reverse proxy in front of the service should cap it too.
+
+**Secret scanning.** [Gitleaks](https://github.com/gitleaks/gitleaks) runs as a pre-commit hook on every commit (`.pre-commit-config.yaml`, pinned release; pre-commit fetches the Go toolchain itself), so a staged secret blocks the commit. `.env` is gitignored and `.env.example` documents the contract. The hook only sees staged changes, so the whole history is scanned separately, with the official image from GHCR (the Docker Hub mirror `zricethezav/gitleaks` can be blocked by organisation policy; the repository is mounted read-only):
+
+```bash
+docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact
+```
+
+Scan record (2026-12-07, Gitleaks v8.30.1, default ruleset, all branches): **52 commits scanned (every non-merge commit; merges carry no diff), about 850 KB, no leaks found**. `git log --all -- .env` is empty, so `.env` was never committed. Re-run the scan before the final `dev` -> `main` PR.
+
+Hook check (2026-12-07): a staged file containing a random, GitHub-token-shaped string made `pre-commit run gitleaks` fail with exit code 1 (`RuleID: github-pat`, file and line reported, the secret redacted); pre-commit aborts a commit on that exit code. The file was removed afterwards. To repeat it: `echo 'GITHUB_TOKEN=ghp_<36 random letters and digits>' > scratch_secret.txt && git add scratch_secret.txt && uv run pre-commit run gitleaks`, then `git reset -q scratch_secret.txt && rm scratch_secret.txt`.
 
 ### Docker
 

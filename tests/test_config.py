@@ -81,6 +81,8 @@ def test_serving_model_root_is_anchored_to_the_project_root_and_overridable(
         ("SERVING__DEVICE", "cuda"),
         ("SERVING__MAX_PENDING_REQUESTS", "0"),
         ("API__REQUEST_TIMEOUT_SECONDS", "0"),
+        ("API__SHUTDOWN_DRAIN_SECONDS", "-1"),
+        ("API__MAX_BODY_BYTES", "0"),
     ],
 )
 def test_invalid_serving_values_fail_at_startup(

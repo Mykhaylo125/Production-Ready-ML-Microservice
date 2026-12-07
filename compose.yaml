@@ -70,12 +70,21 @@ services:
       #no value = taken from the host environment only if set, so the pin stays in configs/default.yaml;
       #override for a differently trained store: SERVING__MODEL_VERSION=1 docker compose up api
       - SERVING__MODEL_VERSION
+    healthcheck:
+      #/ready, not /health: "healthy" means the model is loaded and the service takes traffic
+      #(python, not curl: the slim image has no curl)
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 30s #model load and warm-up
     ports:
       - "8000:8000" #http://localhost:8000/docs
     volumes:
       - app-data:/data #predictions are written here
       - model-store:/models:ro #read-only: serving never modifies the artifact
-    #must exceed api.shutdown_timeout_seconds (10), or Docker SIGKILLs the process mid-drain
+    #must exceed api.shutdown_drain_seconds (2) + api.shutdown_timeout_seconds (10), or Docker
+    #SIGKILLs the process mid-drain
     stop_grace_period: 15s
 
 volumes:

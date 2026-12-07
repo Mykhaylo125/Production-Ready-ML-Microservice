@@ -5,6 +5,8 @@ api:
   port: 8000
   request_timeout_seconds: 5 #queue wait + inference; a single prediction takes tens of milliseconds
   shutdown_timeout_seconds: 10 #grace period for in-flight requests after SIGTERM
+  shutdown_drain_seconds: 2 #/ready is 503 for this long before the socket closes (docker stop budget: drain + grace < stop_grace_period)
+  max_body_bytes: 16384 #request size cap; well above serving.max_text_chars of JSON-escaped text
 
 model:
   name: distilbert/distilbert-base-uncased

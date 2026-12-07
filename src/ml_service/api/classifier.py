@@ -10,6 +10,7 @@ from typing import Protocol
 import torch
 from pydantic import ValidationError
 from transformers import AutoModelForSequenceClassification, AutoTokenizer, PreTrainedModel
+from transformers.utils import logging as hf_logging
 
 from ml_service.api.errors import InferenceError, StartupError
 from ml_service.config import DevicePreference
@@ -59,6 +60,8 @@ class IntentClassifier:
                 f"{expected_version!r}"
             )
         self.device = resolve_device(device_preference)
+        # the weight-loading progress bar writes raw text to stderr, which breaks JSON log lines
+        hf_logging.disable_progress_bar()
         self._tokenizer = AutoTokenizer.from_pretrained(model_dir)
         model: PreTrainedModel = AutoModelForSequenceClassification.from_pretrained(model_dir)
         self._check_head(model, model_dir)

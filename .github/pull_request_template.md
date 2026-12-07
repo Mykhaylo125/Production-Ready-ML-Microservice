@@ -18,4 +18,4 @@
 - [ ] `uv run pyright` passes
 - [ ] `uv run pytest` passes (when tests exist)
 - [ ] README/docs updated if setup or behavior changed
-- [ ] No secrets or `.env` contents committed
+- [ ] No secrets or `.env` contents committed (the gitleaks pre-commit hook passes)

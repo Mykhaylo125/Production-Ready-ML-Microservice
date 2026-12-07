@@ -2,6 +2,11 @@
 #(no second pinned version to drift) and a stale lockfile fails the commit.
 #A hook that rewrites files fails the commit: re-stage the changes and commit again.
 repos:
+  #scans what is about to be committed for secrets; pre-commit downloads the Go toolchain itself
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
   - repo: local
     hooks:
       - id: ruff-check
