@@ -6,7 +6,7 @@ import pytest
 import torch
 from sqlalchemy import Engine
 from train_helpers import INTENT_NAMES, seed_dataset, tiny_model, tiny_tokenizer
-from transformers import EvalPrediction
+from transformers import BertConfig, BertForSequenceClassification, EvalPrediction
 
 from ml_service.config import get_settings
 from ml_service.db.models import DatasetVersion, Intent, Sample, Split
@@ -59,6 +59,23 @@ def test_full_trains_everything_and_counts_grow_with_the_strategy():
         apply_strategy(model, strategy)
         counts[strategy], total = count_parameters(model)
     assert counts["head_only"] < counts["partial"] < counts["full"] == total
+
+
+def test_strategies_reject_a_model_that_is_not_distilbert():
+    other = BertForSequenceClassification(
+        BertConfig(
+            vocab_size=20,
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            intermediate_size=32,
+        )
+    )
+
+    with pytest.raises(TrainingError, match=r"DistilBERT only.*BertForSequenceClassification"):
+        apply_strategy(other, "head_only")
+
+    assert all(p.requires_grad for p in other.parameters())  # nothing was frozen on the way out
 
 
 def test_weighted_loss_matches_the_hand_computed_value():

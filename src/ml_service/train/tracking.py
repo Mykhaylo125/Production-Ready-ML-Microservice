@@ -93,7 +93,8 @@ class MlflowMetricsCallback(TrainerCallback):
 
 def log_transformers_model(model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase) -> ModelInfo:
     """Log model + tokenizer as an MLflow transformers model; artifacts upload via the server."""
-    model.to("cpu")  # pyright: ignore[reportArgumentType]  # the saved weights must not depend on the training device
+    # .cpu(), not .to(): transformers wraps `to` with functools.wraps, which hides the signature
+    model.cpu()  # the saved weights must not depend on the training device
     return mlflow_transformers.log_model(
         transformers_model={"model": model, "tokenizer": tokenizer},
         name=MODEL_ARTIFACT_NAME,
