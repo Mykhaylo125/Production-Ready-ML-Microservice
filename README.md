@@ -336,6 +336,10 @@ The classifier is closed-set (77 intents), so out-of-domain text still gets some
 
 0.6 is the first value that rejects every off-topic sentence while losing under 5 % of correct predictions; 0.7 doubles that loss for no gain on this set. The off-topic set is only a sanity check (twelve sentences), not a benchmark, and softmax confidence is uncalibrated, so treat the threshold as a heuristic.
 
+### One intent per message
+
+The model gives one label per message. If a message holds two requests, for example `I lost my card and also want to change my pin`, the answer covers only one of them (`change_pin` here, with 0.95 confidence), and the response does not say that the other was ignored. Clients should treat the intent as "the main request", not as a full reading of the message. See bug 3 in the [bug report](#bug-report-what-accuracy-hid).
+
 ### Stored predictions and privacy
 
 Each served prediction is stored (request id, intent, confidence, model version, time). Raw user text can be sensitive, so only the first `serving.stored_text_max_chars` (200) characters are kept; set it to 0 to store none.
