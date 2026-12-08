@@ -1,0 +1,60 @@
+#Shared, non-secret settings. Profile files (dev.yaml / prod.yaml) override only what differs.
+#Secrets never go here: use .env (see .env.example).
+api:
+  host: 127.0.0.1
+  port: 8000
+  request_timeout_seconds: 5 #queue wait + inference; a single prediction takes tens of milliseconds
+  shutdown_timeout_seconds: 10 #grace period for in-flight requests after SIGTERM
+  shutdown_drain_seconds: 2 #/ready is 503 for this long before the socket closes (docker stop budget: drain + grace < stop_grace_period)
+  max_body_bytes: 16384 #request size cap; well above serving.max_text_chars of JSON-escaped text
+
+model:
+  name: distilbert/distilbert-base-uncased
+  revision: 12040accade4e8a0f71eabdb258fecc2e7e948be #pinned HF commit SHA
+
+serving:
+  model_root: models #where promote exported the model (relative to the project root)
+  model_version: "2" #exact exported version to serve (the champion of the recorded experiments)
+  device: auto #auto = Apple GPU (mps) when available, else cpu
+  min_confidence: 0.6 #below this the answer is "unknown"; chosen from validation data (see README)
+  max_pending_requests: 32 #beyond this the API answers 503 instead of queueing without bound
+  max_text_chars: 1000
+  stored_text_max_chars: 200 #predictions keeps a truncated copy of the input text
+
+logging:
+  level: INFO
+  format: text
+
+database:
+  path: data/app.db
+
+mlflow:
+  tracking_uri: http://localhost:5000
+  experiment_name: ml-service
+  registered_model_name: banking-intent-classifier
+
+etl:
+  dataset_name: PolyAI/banking77
+  dataset_revision: 1846984189f2bc0ac51c6fc3a600fa9e1714e0c6 #pinned HF commit SHA
+  val_fraction: 0.2 #share of the cleaned train split held out as validation
+  seed: 42 #drives the train/val split, so the dataset version hash is reproducible
+
+training:
+  #shared by every experiment, so runs differ only by what is listed under experiments
+  epochs: 4
+  batch_size: 32
+  weight_decay: 0.01
+  warmup_ratio: 0.06 #linear warmup, then linear decay to 0
+  max_grad_norm: 1.0
+  seed: 42
+  max_samples_per_split: null #caps train, val and test each; set a small number for quick CPU/container runs
+  dataset_version: null #null = latest loaded version; or pin a version hash
+  export_dir: models #promote writes the deployable model here (relative to the project root)
+  #axis 1: how much of the network is trained. Learning rates differ on purpose: a head
+  #trained on frozen features needs a far larger step than a pretrained encoder being nudged
+  experiments:
+    - {name: head_only, strategy: head_only, learning_rate: 1.0e-3, imbalance: none}
+    - {name: partial_ft, strategy: partial, learning_rate: 5.0e-5, imbalance: none}
+    - {name: full_ft, strategy: full, learning_rate: 5.0e-5, imbalance: none}
+    #axis 2: imbalance handling on the best strategy of axis 1 (one correction at a time)
+    - {name: full_ft_weighted_ce, strategy: full, learning_rate: 5.0e-5, imbalance: weighted_ce}

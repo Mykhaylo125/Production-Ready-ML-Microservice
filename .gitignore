@@ -231,3 +231,9 @@ __marimo__/
 
 # Local personal notes for the agentic harness
 CLAUDE.local.md
+
+# Database files (SQLite, WAL side files)
+/data/
+
+#Trained models exported by the promote step (the artifact serving loads)
+/models/

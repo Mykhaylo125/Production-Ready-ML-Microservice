@@ -1,0 +1,90 @@
+[project]
+name = "production-ready-ml-microservice"
+version = "0.1.0"
+description = "NLP classification model taken from raw data to a reproducible, tested, containerized service."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mykhaylo Ivasyuk" }]
+requires-python = ">=3.14"
+dependencies = [
+    "alembic>=1.20.1",
+    "ftfy>=6.3.1",
+    "huggingface-hub>=2.5.0",
+    "pyarrow>=26.0.1",
+    "pydantic-settings>=2.16.4",
+    "pyyaml>=6.0.4",
+    "scikit-learn>=1.9.1",
+    "sqlalchemy>=2.1.9",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.10,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+#dist name differs from the import package, so uv_build needs it spelled out
+module-name = "ml_service"
+
+#a plain `uv sync` installs everything for development; the Dockerfiles pick groups explicitly
+[tool.uv]
+default-groups = ["dev", "train", "mlflow"]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pre-commit>=4.7.0",
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+mlflow = [
+    "mlflow>=3.18.0",
+]
+serve = [
+    "fastapi>=0.165.1",
+    "torch>=2.15.0",
+    "transformers>=5.25.1",
+    "uvicorn>=0.55.0",
+]
+train = [
+    "accelerate>=1.16.0",
+    "mlflow-skinny>=3.18.0",
+    "pandas>=3.1.2",
+    "torch>=2.15.0",
+    "transformers>=5.25.1",
+]
+
+[tool.pytest.ini_options]
+#behavioral tests load the real model, so they are opt-in: `pytest -m behavioral` (the command-line -m wins)
+addopts = "-m 'not behavioral' --strict-markers"
+markers = ["behavioral: CheckList tests that run the real exported model (slow, need models/)"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+#SIM and PERF left out on purpose: their suggestions are often subjective
+select = ["E", "W", "F", "I", "B", "UP", "C4", "N", "S", "PT", "LOG", "G", "T20", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"] #assert is the pytest idiom
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.pyright]
+typeCheckingMode = "standard"
+include = ["src", "tests"]
+venvPath = "."
+venv = ".venv" #lets pyright resolve uv's environment
+
+#Linux (the Docker images) gets CPU-only torch: the default Linux wheel bundles CUDA libraries
+#(gigabytes) that a container without a GPU can never use. macOS resolves from PyPI as usual.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

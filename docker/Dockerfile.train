@@ -1,0 +1,32 @@
+#Fine-tuning job: runs the experiments, promotes the best model and exits (0 = success).
+#CPU only: Docker on macOS cannot reach the Apple GPU (MPS); real experiments run natively.
+
+FROM python:3.14-slim AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.12.10 /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+WORKDIR /app
+#third-party dependencies first (the expensive layer, rebuilt only when the lockfile changes)
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-default-groups --group train --no-install-project
+#then our code; --no-editable puts a real copy of the package into the venv
+COPY README.md LICENSE ./
+COPY src ./src
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-default-groups --group train --no-editable
+
+FROM python:3.14-slim AS runtime
+RUN useradd --system --uid 10001 --create-home train \
+    && mkdir -p /data /models /hf-cache \
+    && chown train /data /models /hf-cache
+COPY --from=builder /app/.venv /app/.venv
+COPY configs /app/configs
+#GIT_PYTHON_REFRESH=quiet: the image has no git, MLflow's source-tracking probe stays silent
+#absolute paths: the config's relative defaults are anchored to the source tree, not the container
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 \
+    CONFIG_DIR=/app/configs APP_ENV=prod \
+    DATABASE__PATH=/data/app.db TRAINING__EXPORT_DIR=/models HF_HOME=/hf-cache \
+    GIT_PYTHON_REFRESH=quiet
+USER train
+WORKDIR /app
+CMD ["python", "-m", "ml_service.train", "all"]

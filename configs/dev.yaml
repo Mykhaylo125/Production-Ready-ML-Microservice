@@ -1,0 +1,5 @@
+logging:
+  level: DEBUG
+
+api:
+  shutdown_drain_seconds: 0 #Ctrl-C exits immediately; the drain matters behind a load balancer
